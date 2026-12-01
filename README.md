@@ -260,6 +260,37 @@ Two complete examples are in the repo:
 - [`examples/server-openai-responses`](examples/server-openai-responses/) — `createResponse` + `listInputItems` + `usage-costs` (multi-tag, body + SSE, four query params, required param 400)
 - [`examples/server-anthropic-messages`](examples/server-anthropic-messages/) — `messages_post` with a small overlay that declares `text/event-stream` on the 200 (Anthropic's published spec omits it)
 
+### Stream downloads and set response headers in Axum
+
+Opt an operation into raw success responses when its handler needs to send a
+streamed body or set response headers at runtime.
+
+```toml
+[server]
+framework = "axum"
+operations = ["exportDeviceSamples"]
+raw_response_operations = ["exportDeviceSamples"]
+```
+
+Each entry is an operation ID selected by `server.operations`. For that operation,
+explicit `2xx` responses and the `2XX` range carry an `axum::response::Response`.
+For a CSV export with a declared `200` response, return this from the generated
+trait method, where `csv_chunks` yields results containing byte chunks.
+
+```rust
+let response = axum::response::Response::builder()
+    .status(axum::http::StatusCode::OK)
+    .header("content-type", "text/csv; charset=utf-8")
+    .header("content-disposition", "attachment; filename=samples.csv")
+    .body(axum::body::Body::from_stream(csv_chunks))
+    .expect("valid response headers");
+ExportDeviceSamplesResponse::Ok(response)
+```
+
+The handler supplies the status, media type, headers, and body required by the
+OpenAPI response. Generated code passes them through unchanged. Typed error
+and `default` variants, SSE variants, and request validation are still available.
+
 ## Generated Output
 
 | File | Description |
@@ -1001,6 +1032,7 @@ operations = [                          # selectors: operationId | "METHOD /path
   "POST /v1/messages",
   "tag:Responses",
 ]
+raw_response_operations = []            # selected operation IDs with raw Axum success responses
 prune_models = false                    # drop schemas outside the combined selected
                                         # client/server operation closure
 

@@ -72,6 +72,7 @@ fn programmatic_validation_limits_are_checked_at_generation_boundary() {
             tracing_enabled: false,
             server: Some(ServerSection {
                 framework: "axum".into(),
+                raw_response_operations: vec![],
                 operations: vec!["createPayload".into()],
                 prune_models: true,
                 validation,
@@ -107,6 +108,7 @@ fn xml_request_media_is_accepted_as_text_during_server_generation() {
     let analysis = analyzer.analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["postXml".into()],
         prune_models: true,
         validation: Default::default(),
@@ -148,6 +150,7 @@ fn typed_multipart_request_generates_axum_extraction() {
     let analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["uploadFile".into()],
         prune_models: true,
         validation: Default::default(),
@@ -199,6 +202,7 @@ fn typed_multipart_additional_properties_are_rejected() {
     let analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["uploadMap".into()],
         prune_models: true,
         validation: Default::default(),
@@ -231,6 +235,7 @@ fn unsupported_request_media_is_rejected_during_server_generation() {
     let analysis = analyzer.analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["postCustom".into()],
         prune_models: true,
         validation: Default::default(),
@@ -267,6 +272,7 @@ fn cyclic_multipart_aliases_are_rejected_without_recursing() {
     let analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["uploadCycle".into()],
         prune_models: true,
         validation: Default::default(),
@@ -298,6 +304,7 @@ fn schema_less_request_content_is_rejected_during_server_generation() {
     let analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["triggerAction".into()],
         prune_models: true,
         validation: Default::default(),
@@ -329,6 +336,7 @@ fn generated_json_pipeline_validates_before_invoking_the_api() {
         tracing_enabled: false,
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["createPayload".into(), "maybePayload".into()],
             prune_models: true,
             validation: ServerValidationSection {

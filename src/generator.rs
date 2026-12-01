@@ -750,11 +750,7 @@ impl CodeGenerator {
         // dependency collection, and disk writes cannot drift from the CLI's
         // post-processing path.
         if !self.config.registry_only
-            && let Some(server) = self
-                .config
-                .server
-                .as_ref()
-                .filter(|server| !server.operations.is_empty())
+            && let Some(server) = &self.config.server
         {
             let server_files =
                 crate::server::codegen::ServerCodegen::new(&self.config, analysis, server)

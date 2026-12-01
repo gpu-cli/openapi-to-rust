@@ -57,6 +57,7 @@ fn generated_parameters_and_form_are_typed_validated_and_redacted() {
         tracing_enabled: false,
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["checkItem".into(), "submitForm".into()],
             prune_models: true,
             validation: ServerValidationSection {
@@ -225,6 +226,7 @@ fn simple_array_header_is_typed_for_client_and_server() {
     let mut analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["getAttributes".into()],
         prune_models: true,
         validation: Default::default(),
@@ -298,6 +300,7 @@ fn unconstrained_parameter_still_has_a_compiled_validation_target() {
     let analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["anything".into()],
         prune_models: true,
         validation: Default::default(),

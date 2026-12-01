@@ -291,6 +291,9 @@ pub struct ServerSection {
     /// Empty ⇒ section is a no-op.
     #[serde(default)]
     pub operations: Vec<String>,
+    /// Selected operation IDs whose success variants carry a complete Axum response.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_response_operations: Vec<String>,
     /// Emit only the model types reachable (transitively) from all selected
     /// output scopes. When client and server generation coexist, pruning keeps
     /// the union of both operation sets plus configured streaming event roots.

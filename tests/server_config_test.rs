@@ -48,11 +48,13 @@ fn server_section_parses_and_validates() {
         r#"[server]
 framework = "axum"
 operations = ["createResponse", "tag:Embeddings", "POST /v1/messages"]
+raw_response_operations = ["createResponse"]
 "#,
     );
     let cfg = ConfigFile::load(config_file.path()).expect("config loads");
     let server = cfg.server.expect("[server] present");
     assert_eq!(server.framework, "axum");
+    assert_eq!(server.raw_response_operations, ["createResponse"]);
     let selectors = server.parsed_selectors().expect("selectors parse");
     assert_eq!(selectors.len(), 3);
     assert_eq!(selectors[0], Selector::OperationId("createResponse".into()));
@@ -102,6 +104,7 @@ operations = []
     let cfg = ConfigFile::load(config_file.path()).expect("config loads");
     let server = cfg.server.expect("[server] present");
     assert!(server.operations.is_empty());
+    assert!(server.raw_response_operations.is_empty());
     assert!(server.parsed_selectors().expect("parse").is_empty());
 }
 

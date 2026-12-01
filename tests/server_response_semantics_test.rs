@@ -294,6 +294,7 @@ fn raw_component_names_use_canonical_model_types_in_server_code() {
         enable_async_client: false,
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["deleteVideo".into(), "createTopup".into(), "get".into()],
             prune_models: true,
             validation: ServerValidationSection {
@@ -329,18 +330,36 @@ fn raw_component_names_use_canonical_model_types_in_server_code() {
 fn generated_responses_preserve_status_ranges_media_and_sse_status() {
     let temp = tempfile::TempDir::new().unwrap();
     let output_dir = temp.path().join("src/generated");
-    let mut analysis = SchemaAnalyzer::new(response_spec())
-        .unwrap()
-        .analyze()
-        .unwrap();
+    let mut spec = response_spec();
+    spec["paths"]["/samples"] = json!({ "get": {
+        "operationId": "exportDeviceSamples",
+        "tags": ["Exports"],
+        "responses": {
+            "200": { "description": "CSV export", "content": {
+                "text/csv": { "schema": { "type": "string" } },
+                "text/event-stream": {}
+            }, "headers": { "Content-Disposition": { "schema": { "type": "string" } } } },
+            "204": { "description": "no content" },
+            "2XX": { "description": "XML export", "content": {
+                "application/xml": { "schema": { "type": "object" } }
+            }},
+            "400": { "description": "bad request", "content": {
+                "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } }
+            }},
+            "default": { "description": "fallback" }
+        }
+    }});
+    let mut analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec!["exportDeviceSamples".into()],
         operations: vec![
             "createThing".into(),
             "streamThing".into(),
             "getText".into(),
             "getBinary".into(),
             "getWildcard".into(),
+            "GET /samples".into(),
         ],
         prune_models: true,
         validation: ServerValidationSection {
@@ -432,6 +451,88 @@ mod tests {
         assert_eq!(streamed.status(), StatusCode::ACCEPTED);
         assert_eq!(streamed.headers()[CONTENT_TYPE], "text/event-stream");
     }
+
+    #[derive(Clone)]
+    struct Exports(std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<bytes::Bytes>>>>);
+
+    #[async_trait::async_trait]
+    impl ExportsApi for Exports {
+        async fn export_device_samples(&self) -> ExportDeviceSamplesResponse {
+            use axum::body::Body;
+            use futures_util::{stream, StreamExt};
+            use std::convert::Infallible;
+
+            let Some(tail) = self.0.lock().unwrap().take() else {
+                return ExportDeviceSamplesResponse::BadRequest("invalid export".into());
+            };
+            let csv = stream::once(async { Ok::<_, Infallible>(bytes::Bytes::from_static(b"id\n")) })
+                .chain(stream::once(async move { Ok::<_, Infallible>(tail.await.unwrap()) }));
+            let response = axum::response::Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_TYPE, "text/csv; charset=utf-8")
+                .header("content-disposition", "attachment; filename=samples.csv")
+                .body(Body::from_stream(csv))
+                .unwrap();
+            ExportDeviceSamplesResponse::Ok(response)
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_success_streams_through_router_with_handler_headers_and_status() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use std::time::Duration;
+        use tokio::{sync::oneshot, time::timeout};
+        use tower::ServiceExt;
+
+        let (send_tail, tail) = oneshot::channel();
+        let app = exports_api_router(Exports(std::sync::Arc::new(std::sync::Mutex::new(Some(tail)))));
+        let request = || Request::get("/samples").body(Body::empty()).unwrap();
+        let limit = Duration::from_secs(3);
+        let response = timeout(limit, app.clone().oneshot(request())).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()[CONTENT_TYPE], "text/csv; charset=utf-8");
+        assert_eq!(
+            response.headers()["content-disposition"], "attachment; filename=samples.csv",
+        );
+
+        let mut body = response.into_body();
+        let first = timeout(limit, body.frame()).await.unwrap().unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap(), "id\n");
+        send_tail.send(bytes::Bytes::from_static(b"42\n")).unwrap();
+        assert_eq!(body.collect().await.unwrap().to_bytes(), "42\n");
+
+        let bad_request = app.oneshot(request()).await.unwrap();
+        assert_eq!(bad_request.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(bad_request.headers()[CONTENT_TYPE], "application/problem+json");
+    }
+
+    #[test]
+    fn raw_success_handles_status_ranges_and_preserves_sse_and_default() {
+        use axum::{body::Body, response::Response};
+        let response = Response::builder().status(StatusCode::CREATED)
+            .header(CONTENT_TYPE, "application/xml").body(Body::from("<samples/>")).unwrap();
+        let success = ExportDeviceSamplesResponse::Success(response).into_response();
+        assert_eq!(success.status(), StatusCode::CREATED);
+        assert_eq!(success.headers()[CONTENT_TYPE], "application/xml");
+
+        let empty = Response::builder().status(StatusCode::NO_CONTENT).body(Body::empty()).unwrap();
+        assert_eq!(
+            ExportDeviceSamplesResponse::NoContent(empty).into_response().status(),
+            StatusCode::NO_CONTENT,
+        );
+        assert_eq!(
+            ExportDeviceSamplesResponse::Default(StatusCode::BAD_GATEWAY).into_response().status(),
+            StatusCode::BAD_GATEWAY,
+        );
+
+        let stream = sse_response(futures_util::stream::empty());
+        let sse = ExportDeviceSamplesResponse::OkStream(
+            stream, ExportDeviceSamplesResponseOkHeaders { content_disposition: None },
+        ).into_response();
+        assert_eq!(sse.status(), StatusCode::OK);
+        assert_eq!(sse.headers()[CONTENT_TYPE], "text/event-stream");
+    }
 }
 "#,
     )
@@ -449,10 +550,13 @@ axum = "0.8"
 bytes = "1"
 futures-core = "0.3"
 futures-util = "0.3"
+http-body-util = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 serde_urlencoded = "0.7"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
 "#,
     )
     .unwrap();
@@ -474,6 +578,38 @@ serde_urlencoded = "0.7"
 }
 
 #[test]
+fn raw_response_operation_ids_must_be_selected_for_the_server() {
+    for (operation, raw_id, expected_error) in [
+        (Some("getText"), "getTex", "Did you mean `getText`?"),
+        (Some("getText"), "GET /text", "no operation with id"),
+        (Some("getText"), "getBinary", "must also be selected"),
+        (None, "getText", "must also be selected"),
+    ] {
+        let mut analysis = SchemaAnalyzer::new(response_spec())
+            .unwrap()
+            .analyze()
+            .unwrap();
+        let generator = CodeGenerator::new(GeneratorConfig {
+            enable_async_client: false,
+            server: Some(ServerSection {
+                framework: "axum".into(),
+                operations: operation.into_iter().map(str::to_owned).collect(),
+                raw_response_operations: vec![raw_id.into()],
+                prune_models: false,
+                validation: ServerValidationSection::default(),
+            }),
+            ..Default::default()
+        });
+        let error = generator
+            .generate_all(&mut analysis)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("server.raw_response_operations"), "{error}");
+        assert!(error.contains(expected_error), "{error}");
+    }
+}
+
+#[test]
 fn text_response_content_generates_a_string_variant() {
     let spec = json!({
         "openapi": "3.1.0",
@@ -488,6 +624,7 @@ fn text_response_content_generates_a_string_variant() {
     let analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["getReport".into()],
         prune_models: false,
         validation: Default::default(),
@@ -527,6 +664,7 @@ fn text_wildcard_response_is_rejected_instead_of_emitting_wildcard_content_type(
 
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["getReport".into()],
         prune_models: false,
         validation: Default::default(),
@@ -566,6 +704,7 @@ fn supported_json_representation_allows_unsupported_alternatives() {
     assert!(response.unsupported_media_types.is_empty());
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["getReport".into()],
         prune_models: false,
         validation: Default::default(),

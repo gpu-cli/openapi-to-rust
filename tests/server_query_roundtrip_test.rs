@@ -270,6 +270,7 @@ fn generated_client_and_server_round_trip_typed_query_parameters() {
     let output_dir = temp.path().join("src/generated");
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["queryRoundTrip".into()],
         prune_models: true,
         validation: Default::default(),
@@ -597,6 +598,7 @@ fn server_generation_error(spec: Value) -> String {
     let analysis = analyzer.analyze().expect("analysis");
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["badQuery".into()],
         prune_models: false,
         validation: Default::default(),

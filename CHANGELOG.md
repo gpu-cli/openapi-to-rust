@@ -6,8 +6,12 @@ when correcting output that was wrong or incomplete on the wire.
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-11-30
+
 ### Added
 
+- Opt-in `server.raw_response_operations` passes through complete Axum success
+  responses so handlers can stream downloads and set response headers (#123).
 - Opt-in `generator.derives.models` adds derives to all generated model structs
   and enums, including inline models and payload unions (#120).
 
@@ -988,7 +992,8 @@ would have passed any amount of spec-diffing.
   signed enum values, recursive unions, parameter collisions, optional request
   bodies, range response codes, and path-segment encoding.
 
-[Unreleased]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.20.0...HEAD
+[Unreleased]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.24.0...v0.25.0
 [0.20.0]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.18.0...v0.19.0
 [0.18.0]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.17.0...v0.18.0

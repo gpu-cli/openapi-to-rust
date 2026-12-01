@@ -49,6 +49,7 @@ fn response_enums_avoid_retained_model_names_and_compile() {
     let output_dir = temp.path().join("src/generated");
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         // Reverse lexical order to verify allocation is not selector-order dependent.
         operations: vec!["listThings".into(), "getThing".into()],
         prune_models: true,

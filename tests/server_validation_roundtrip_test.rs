@@ -97,6 +97,7 @@ fn generated_and_handwritten_clients_round_trip_validation_problems_over_http() 
         tracing_enabled: false,
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["createWidget".into()],
             prune_models: true,
             validation: ServerValidationSection {

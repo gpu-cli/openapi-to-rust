@@ -122,6 +122,7 @@ fn invalid_header_names_are_rejected() {
         enable_async_client: false,
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["plain".into()],
             prune_models: true,
             validation: ServerValidationSection::default(),
@@ -176,6 +177,7 @@ fn response_header_names_avoid_parameter_enums_and_are_stable_across_selectors()
             enable_async_client: false,
             server: Some(ServerSection {
                 framework: "axum".into(),
+                raw_response_operations: vec![],
                 operations: operations.map(String::from).to_vec(),
                 prune_models: true,
                 validation: ServerValidationSection::default(),
@@ -222,6 +224,7 @@ fn assert_generated_headers(spec: serde_json::Value, model: &str, ok_headers: &s
         enable_async_client: false,
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["login".into(), "plain".into()],
             prune_models: true,
             validation: ServerValidationSection {

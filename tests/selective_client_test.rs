@@ -369,6 +369,7 @@ fn registry_only_pruning_does_not_reintroduce_an_async_client_scope() {
         }),
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["getUser".into()],
             prune_models: true,
             validation: Default::default(),
@@ -436,6 +437,7 @@ fn generated_custom_method_server_route_compiles_with_exact_guard() {
     let output_dir = temp.path().join("src/generated");
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["QUERY /things".into(), "PURGE /things".into()],
         prune_models: true,
         validation: Default::default(),
@@ -572,6 +574,7 @@ fn cross_tag_custom_methods_on_one_path_fail_during_generation() {
     let analysis = analyzer.analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["QUERY /things".into(), "PURGE /things".into()],
         prune_models: false,
         validation: Default::default(),
@@ -602,6 +605,7 @@ fn standalone_client_generation_does_not_validate_server_scope() {
         }),
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["doesNotExist".into()],
             prune_models: false,
             validation: Default::default(),
@@ -716,6 +720,7 @@ fn model_pruning_keeps_union_of_client_and_server_reachability() {
         }),
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["hostLocal".into()],
             prune_models: false,
             validation: Default::default(),
@@ -743,6 +748,7 @@ fn server_pruning_preserves_every_operation_for_an_unscoped_client() {
         client: None,
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["getUser".into()],
             prune_models: true,
             validation: Default::default(),

@@ -247,6 +247,7 @@ fn streaming_config() -> StreamingConfig {
 fn server_config() -> ServerSection {
     ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["listItems".into(), "streamItems".into()],
         prune_models: false,
         validation: Default::default(),
@@ -256,6 +257,7 @@ fn server_config() -> ServerSection {
 fn plain_server_config() -> ServerSection {
     ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["listItems".into()],
         prune_models: false,
         validation: Default::default(),
@@ -307,6 +309,7 @@ fn multipart_server_enables_axum_multipart_feature() {
             tracing_enabled: false,
             server: Some(ServerSection {
                 framework: "axum".into(),
+                raw_response_operations: vec![],
                 operations: vec!["uploadPayload".into()],
                 prune_models: false,
                 validation: Default::default(),
@@ -340,6 +343,7 @@ fn multipart_client_and_server_compile_for_every_binary_strategy() {
                 },
                 server: Some(ServerSection {
                     framework: "axum".into(),
+                    raw_response_operations: vec![],
                     operations: vec!["uploadPayload".into()],
                     prune_models: false,
                     validation: ServerValidationSection {

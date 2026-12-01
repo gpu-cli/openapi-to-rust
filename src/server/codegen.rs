@@ -247,6 +247,10 @@ pub enum ServerCodegenError {
     Parse(#[from] super::SelectorParseError),
     #[error("server selector: {0}")]
     Resolve(#[from] super::SelectorResolveError),
+    #[error("server.raw_response_operations: {0}")]
+    RawResponseOperation(#[source] super::SelectorResolveError),
+    #[error("server.raw_response_operations: `{0}` must also be selected by server.operations")]
+    RawResponseOperationNotSelected(String),
     #[error("internal: {0}")]
     Internal(String),
     #[error(
@@ -475,7 +479,7 @@ impl<'a> ServerCodegen<'a> {
 
     /// Resolve selectors and emit `server/{mod,api,errors}.rs`.
     pub fn generate(&self) -> Result<Vec<GeneratedFile>, ServerCodegenError> {
-        if self.server.operations.is_empty() {
+        if self.server.operations.is_empty() && self.server.raw_response_operations.is_empty() {
             return Ok(Vec::new());
         }
         if !(1..=100).contains(&self.server.validation.max_errors) {
@@ -497,6 +501,25 @@ impl<'a> ServerCodegen<'a> {
             .map(|s| Selector::parse(s))
             .collect::<Result<_, _>>()?;
         let resolution = super::resolve(&selectors, &index)?;
+        let raw_selectors: Vec<_> = self
+            .server
+            .raw_response_operations
+            .iter()
+            .map(|id| Selector::OperationId(id.clone()))
+            .collect();
+        let raw_operations = super::resolve(&raw_selectors, &index)
+            .map_err(ServerCodegenError::RawResponseOperation)?;
+        for operation in raw_operations.operations {
+            if !resolution
+                .operations
+                .iter()
+                .any(|selected| selected.operation_id == operation.operation_id)
+            {
+                return Err(ServerCodegenError::RawResponseOperationNotSelected(
+                    operation.operation_id,
+                ));
+            }
+        }
 
         // Look up full OperationInfo for each resolved op (we need
         // parameters, request body, response schemas — the summary
@@ -797,6 +820,10 @@ impl<'a> ServerCodegen<'a> {
         operations: &[&OperationInfo],
     ) -> Result<(), ServerCodegenError> {
         for operation in operations {
+            let raw_response = self
+                .server
+                .raw_response_operations
+                .contains(&operation.operation_id);
             if let Some(responses) = self
                 .analysis
                 .operation_responses
@@ -804,7 +831,7 @@ impl<'a> ServerCodegen<'a> {
             {
                 for (status, response) in responses {
                     // A Response Object may advertise multiple representations.
-                    // Generation is viable whenever at least one buffered or SSE
+                    // Generation is viable whenever at least one buffered, raw, or SSE
                     // representation can be emitted; unsupported alternatives
                     // do not invalidate that supported path.
                     if let Some(header) = response
@@ -822,6 +849,7 @@ impl<'a> ServerCodegen<'a> {
                         && response.body.is_none()
                         && response.schema_name.is_none()
                         && !response.supports_streaming
+                        && !(raw_response && is_success_response(status))
                     {
                         return Err(ServerCodegenError::UnsupportedResponseContent {
                             operation_id: operation.operation_id.clone(),
@@ -3312,6 +3340,8 @@ impl<'a> ServerCodegen<'a> {
         } else {
             quote! {}
         };
+        let allow_unused_imports = (!self.server.raw_response_operations.is_empty())
+            .then(|| quote! { #[allow(unused_imports)] });
 
         // We deliberately do NOT import `axum::response::Response` here:
         // many specs declare a schema literally named `Response`
@@ -3320,14 +3350,13 @@ impl<'a> ServerCodegen<'a> {
         // IntoResponse impl returns `axum::response::Response`
         // fully qualified.
         quote! {
-            //! Per-operation response enums. Pick a variant to pick a
-            //! status code — IntoResponse maps each variant to its
-            //! documented (StatusCode, Json) pair.
+            //! Per-operation response enums and their Axum conversions.
 
             #provenance_attribute
 
             #![allow(clippy::large_enum_variant)]
 
+            #allow_unused_imports
             use axum::{
                 http::StatusCode,
                 response::IntoResponse,
@@ -3397,9 +3426,24 @@ impl<'a> ServerCodegen<'a> {
         };
 
         let mut header_structs: Vec<TokenStream> = Vec::new();
+        let raw_response = self
+            .server
+            .raw_response_operations
+            .contains(&op.operation_id);
         for (status, response) in responses {
             let base_name = status_variant_name(status);
             let variant = format_ident!("{}", base_name);
+            let raw_success = raw_response && is_success_response(status);
+            if raw_success {
+                variants.push(quote! {
+                    /// Pass through the handler's status, headers, and body.
+                    #variant(::axum::response::Response)
+                });
+                arms.push(quote! { Self::#variant(response) => response });
+                if !response.supports_streaming {
+                    continue;
+                }
+            }
             let runtime_status = response_uses_runtime_status(status);
             let status_expr = status_token(status);
             let status_guard = runtime_status_guard(status, quote! { status });
@@ -3435,7 +3479,7 @@ impl<'a> ServerCodegen<'a> {
                     })
             });
 
-            if let Some(body) = buffered_body {
+            if let Some(body) = buffered_body.filter(|_| !raw_success) {
                 let (body_ty, response_body, media_type, wildcard) = match body {
                     OperationResponseBody::Json {
                         schema_name,
@@ -3530,7 +3574,7 @@ impl<'a> ServerCodegen<'a> {
                         }
                     });
                 }
-            } else if !response.has_content {
+            } else if !raw_success && !response.has_content {
                 if let Some(plan) = &headers_plan {
                     let ty = &plan.ty;
                     if runtime_status {
@@ -4080,6 +4124,11 @@ pub fn status_variant_name(status: &str) -> String {
 
 fn response_uses_runtime_status(status: &str) -> bool {
     status == "default" || matches!(status.as_bytes(), [b'1'..=b'5', b'X' | b'x', b'X' | b'x'])
+}
+
+fn is_success_response(status: &str) -> bool {
+    matches!(status.as_bytes(), [b'2', b'0'..=b'9', b'0'..=b'9'])
+        || status.eq_ignore_ascii_case("2XX")
 }
 
 fn runtime_status_guard(status: &str, value: TokenStream) -> TokenStream {

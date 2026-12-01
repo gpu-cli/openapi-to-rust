@@ -24,6 +24,7 @@ fn server_generation_reports_colliding_raw_tags_and_rust_identifier() {
     let analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         // Reverse lexical order to verify the diagnostic remains stable.
         operations: vec!["getUnderscore".into(), "getHyphen".into()],
         prune_models: false,

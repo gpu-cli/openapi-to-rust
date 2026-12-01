@@ -57,6 +57,7 @@ fn raw_transport_decoders_coexist_with_schema_validation() {
         enable_async_client: false,
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: vec!["tag:Binary".into(), "tag:Text".into()],
             prune_models: true,
             validation: Default::default(),
@@ -79,6 +80,7 @@ fn generated_client_and_server_round_trip_bounded_raw_bodies(validation_enabled:
     let output_dir = temp.path().join("src/generated");
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["tag:Binary".into(), "tag:Text".into()],
         prune_models: true,
         validation: ServerValidationSection {
@@ -333,6 +335,7 @@ fn storyden_generated_client_round_trips_raw_bodies_through_generated_server() {
         }),
         server: Some(ServerSection {
             framework: "axum".into(),
+            raw_response_operations: vec![],
             operations: selected,
             prune_models: true,
             validation: ServerValidationSection {

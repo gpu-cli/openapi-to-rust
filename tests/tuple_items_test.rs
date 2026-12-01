@@ -98,6 +98,7 @@ fn positional_items_reach_the_server_validator_as_prefix_items() {
         .expect("spec analyzes");
     let server = ServerSection {
         framework: "axum".into(),
+        raw_response_operations: vec![],
         operations: vec!["example".into()],
         prune_models: true,
         validation: ServerValidationSection::default(),
