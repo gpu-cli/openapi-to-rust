@@ -6,6 +6,8 @@ when correcting output that was wrong or incomplete on the wire.
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-02
+
 ### Added
 
 - Opt-in extensible discriminated unions preserve unknown string tags and their
@@ -997,7 +999,8 @@ would have passed any amount of spec-diffing.
   signed enum values, recursive unions, parameter collisions, optional request
   bodies, range response codes, and path-segment encoding.
 
-[Unreleased]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.26.0...HEAD
+[0.26.0]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.24.0...v0.25.0
 [0.20.0]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.19.0...v0.20.0
 [0.19.0]: https://github.com/gpu-cli/openapi-to-rust/compare/v0.18.0...v0.19.0
