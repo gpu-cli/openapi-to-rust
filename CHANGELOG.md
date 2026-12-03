@@ -6,6 +6,11 @@ when correcting output that was wrong or incomplete on the wire.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in extensible discriminated unions preserve unknown string tags and their
+  full JSON payloads with global and per-union settings (#124).
+
 ## [0.25.0] - 2026-11-30
 
 ### Added

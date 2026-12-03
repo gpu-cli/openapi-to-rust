@@ -1,4 +1,5 @@
 use openapi_to_rust::analysis::SchemaType;
+use openapi_to_rust::config::ConfigFile;
 use openapi_to_rust::{CodeGenerator, GeneratorConfig, SchemaAnalyzer};
 use serde_json::{Value, json};
 use std::{fs, process::Command};
@@ -280,19 +281,129 @@ mod structural_fallback_runtime {
 "#,
     );
 
+    run_generated_tests("discriminator-structural-fallback-smoke", &generated);
+}
+
+#[test]
+fn extensible_discriminated_unions_preserve_only_unknown_string_tags() {
+    let mut spec = structural_fallback_spec();
+    let schemas = spec["components"]["schemas"].as_object_mut().unwrap();
+    schemas.insert("Unknown".into(), schemas["MappedPrimary"].clone());
+    let mut secondary = schemas["MappedPrimary"].clone();
+    secondary["required"] = json!(["kind", "secondary"]);
+    secondary["properties"] = json!({
+        "kind": { "type": "string", "const": "mapped" },
+        "secondary": { "type": "string" }
+    });
+    schemas.insert("MappedSecondary".into(), secondary);
+    let mut shared = schemas["MappedUnion"].clone();
+    shared["oneOf"][1]["$ref"] = json!("#/components/schemas/MappedSecondary");
+    schemas.insert("SharedTagUnion".into(), shared);
+    let mut output = schemas["MappedUnion"].clone();
+    output["oneOf"][0]["$ref"] = json!("#/components/schemas/Unknown");
+    output["discriminator"]["mapping"]["mapped"] = json!("#/components/schemas/Unknown");
+    schemas.insert(
+        "TaskResult".into(),
+        json!({
+            "type": "object",
+            "required": ["output"],
+            "properties": { "output": output }
+        }),
+    );
+
+    let config = r#"
+[generator]
+spec_path = "openapi.json"
+output_dir = "src/generated"
+module_name = "api"
+extensible_unions = true
+
+[features]
+
+[extensible_unions]
+MappedUnion = false
+"#;
+    let config: ConfigFile = toml::from_str(config).unwrap();
+    let serialized = toml::to_string(&config).unwrap();
+    let config: ConfigFile = toml::from_str(&serialized).unwrap();
+    let generate = |config| {
+        let mut analysis = SchemaAnalyzer::new(spec.clone())
+            .unwrap()
+            .analyze()
+            .unwrap();
+        CodeGenerator::new(config).generate(&mut analysis).unwrap()
+    };
+    let mut config = config.into_generator_config();
+    let mut generated = generate(config.clone());
+    config.extensible_unions = false;
+    config
+        .extensible_union_overrides
+        .insert("TaskResultOutput".into(), true);
+    let selective = generate(config);
+    assert!(selective.contains("Unknown2(serde_json::Value)"));
+    assert!(!selective.contains("Unknown(serde_json::Value)"));
+    generated.push_str(
+        r#"
+#[test]
+fn extensible_union_runtime() {
+    let wire = serde_json::json!({
+        "output": {"kind": "file", "url": "https://example.com/a.pdf", "extra": [null, 42]}
+    });
+    let result: TaskResult = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(&result.output, TaskResultOutput::Unknown2(raw) if raw == &wire["output"]));
+    assert_eq!(serde_json::to_value(result).unwrap(), wire);
+
+    let known = serde_json::json!({"kind": "mapped", "primary": "p"});
+    let result: TaskResultOutput = serde_json::from_value(known.clone()).unwrap();
+    assert!(matches!(&result, TaskResultOutput::Unknown(_)));
+    assert_eq!(serde_json::to_value(result).unwrap(), known);
+
+    // The tagless branch accepts this shape, but "mapped" identifies the primary branch.
+    assert!(serde_json::from_value::<TaskResultOutput>(serde_json::json!({
+        "kind": "mapped", "fallback": "f"
+    })).is_err());
+    let tagless = serde_json::json!({"fallback": "f"});
+    let result: TaskResultOutput = serde_json::from_value(tagless.clone()).unwrap();
+    assert!(matches!(result, TaskResultOutput::TaglessFallback(_)));
+    assert_eq!(serde_json::to_value(result).unwrap(), tagless);
+
+    for invalid in [
+        serde_json::json!({"kind": 7, "fallback": "f"}),
+        serde_json::json!({"unrelated": true}),
+    ] {
+        assert!(serde_json::from_value::<TaskResultOutput>(invalid).is_err());
+    }
+    let future = serde_json::json!({"kind": "future"});
+    assert!(serde_json::from_value::<OptionalTagUnion>(future.clone()).is_ok());
+    assert!(serde_json::from_value::<MappedUnion>(future.clone()).is_err());
+    assert!(serde_json::from_value::<CanonicalizingAnyUnion>(future).is_err());
+
+    let shared = serde_json::json!({"kind": "mapped", "secondary": "s"});
+    let result: SharedTagUnion = serde_json::from_value(shared.clone()).unwrap();
+    assert!(matches!(result, SharedTagUnion::MappedSecondary(_)));
+    assert_eq!(serde_json::to_value(result).unwrap(), shared);
+}
+"#,
+    );
+    run_generated_tests("extensible-discriminated-unions-smoke", &generated);
+}
+
+fn run_generated_tests(name: &str, generated: &str) {
     let temp = tempfile::TempDir::new().expect("temporary scratch crate");
     fs::write(
         temp.path().join("Cargo.toml"),
-        r#"[package]
-name = "discriminator-structural-fallback-smoke"
+        format!(
+            r#"[package]
+name = "{name}"
 version = "0.0.0"
 edition = "2024"
 publish = false
 
 [dependencies]
-serde = { version = "1", features = ["derive"] }
+serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
-"#,
+"#
+        ),
     )
     .expect("write scratch manifest");
     fs::create_dir(temp.path().join("src")).expect("create scratch source");
@@ -304,7 +415,8 @@ serde_json = "1"
         .env(
             "CARGO_TARGET_DIR",
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target/discriminator-structural-fallback-smoke"),
+                .join("target")
+                .join(name),
         )
         .output()
         .expect("run generated structural fallback test");

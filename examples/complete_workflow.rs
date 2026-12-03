@@ -313,6 +313,8 @@ fn demonstrate_rust_api(
         streaming_config: None,
         nullable_field_overrides: std::collections::BTreeMap::new(),
         extensible_enum_overrides: std::collections::BTreeMap::new(),
+        extensible_unions: false,
+        extensible_union_overrides: std::collections::BTreeMap::new(),
         schema_extensions: vec![],
         overlays: vec![],
         effective_spec: None,

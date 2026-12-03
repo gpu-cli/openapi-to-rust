@@ -800,6 +800,26 @@ When the spec declares a fixed enum but the API actually returns values outside 
 "ModelResponsePropertiesPromptCacheRetention" = true
 ```
 
+### Extensible discriminated unions
+
+Set `extensible_unions = true` in your existing `[generator]` section to
+preserve unknown string tags in unions that dispatch on a discriminator. To
+opt in for one union, add its schema name or generated Rust type name to
+`[extensible_unions]`. Set an entry to `false` to opt that union out when the
+global option is enabled. Both options default to disabled.
+
+```toml
+[extensible_unions]
+TaskResultOutput = true
+```
+
+An unknown string tag decodes as `Unknown(serde_json::Value)` and serializes
+back to the same JSON value. If a schema variant already uses `Unknown`, the
+fallback receives a numeric suffix. Known tags require a payload that fits
+a branch for that tag. Missing tags follow the existing decoding rules, and
+non-string tags still error. Untagged unions keep their existing decoding
+rules, including nested unions generated without tag dispatch.
+
 ### `type_mappings` — override a primitive's Rust type
 
 ```toml

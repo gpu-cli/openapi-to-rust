@@ -475,6 +475,7 @@ pub fn collect_generated_dep_requirements<'a>(
         for (needle, feature) in [
             ("bytes::", "bytes"),
             ("chrono::", "chrono"),
+            ("(serde_json::Value),", "serde_json"),
             ("time::OffsetDateTime", "time"),
             ("url::Url", "url"),
             ("uuid::", "uuid"),

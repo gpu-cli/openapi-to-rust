@@ -147,6 +147,10 @@ pub struct GeneratorConfig {
     /// declares lowercase but returns uppercase).
     /// Format: "SchemaName" -> true
     pub extensible_enum_overrides: BTreeMap<String, bool>,
+    /// Preserve unknown string tags in unions that dispatch on a discriminator.
+    pub extensible_unions: bool,
+    /// Per-union overrides by schema name or generated Rust name.
+    pub extensible_union_overrides: BTreeMap<String, bool>,
     /// Additional schema extension files to merge into the main spec
     /// These files will be merged additively using simple JSON object merging
     pub schema_extensions: Vec<PathBuf>,
@@ -199,6 +203,8 @@ impl Default for GeneratorConfig {
             streaming_config: None,
             nullable_field_overrides: BTreeMap::new(),
             extensible_enum_overrides: BTreeMap::new(),
+            extensible_unions: false,
+            extensible_union_overrides: BTreeMap::new(),
             schema_extensions: Vec::new(),
             overlays: Vec::new(),
             effective_spec: None,
@@ -3432,6 +3438,45 @@ impl CodeGenerator {
         }
 
         let enclosing = self.to_rust_type_name(&schema.name);
+        let extensible = self
+            .config
+            .extensible_union_overrides
+            .get(&schema.name)
+            .or_else(|| self.config.extensible_union_overrides.get(&enclosing))
+            .copied()
+            .unwrap_or(self.config.extensible_unions);
+        let unknown_variant = extensible.then(|| {
+            let mut used_names = variants
+                .iter()
+                .map(|variant| variant.rust_name.clone())
+                .collect();
+            let name = self.ensure_unique_variant_name_generator(
+                "Unknown".into(),
+                &mut used_names,
+                variants.len(),
+            );
+            format_ident!("{name}")
+        });
+        let unknown_declaration = unknown_variant.as_ref().map(|name| {
+            quote! {
+                /// An unrecognized discriminator tag and its complete JSON payload.
+                #name(serde_json::Value),
+            }
+        });
+        let unknown_serialize = unknown_variant.as_ref().map(|name| {
+            quote! {
+                Self::#name(value) => value.serialize(serializer),
+            }
+        });
+        let unknown_deserialize = match &unknown_variant {
+            Some(name) => quote! { _ => Ok(Self::#name(value)), },
+            None => quote! {
+                other => Err(serde::de::Error::custom(format!(
+                    "unknown discriminator value `{other}` for `{}`",
+                    #discriminator_field,
+                ))),
+            },
+        };
         let variant_shapes: Vec<_> = variants
             .iter()
             .map(|variant| {
@@ -3506,15 +3551,34 @@ impl CodeGenerator {
             }
         });
         let mut deserialize_arms = Vec::new();
+        let mut dispatched_tags = std::collections::HashSet::new();
         for (primary_index, (variant, variant_name, payload)) in variant_shapes.iter().enumerate() {
             for tag in &variant.preferred_discriminator_values {
-                let fallback_attempts = variant_shapes.iter().enumerate().filter_map(
-                    |(fallback_index, (_, fallback_name, fallback_payload))| {
-                        if fallback_index == primary_index {
-                            return None;
-                        }
+                if extensible && !dispatched_tags.insert(tag) {
+                    continue;
+                }
+                // With extensibility enabled, a known tag may dispatch to
+                // another branch only if that branch also accepts the tag.
+                let mut fallback_branches = variant_shapes
+                    .iter()
+                    .enumerate()
+                    .filter(|(fallback_index, (fallback_variant, _, _))| {
+                        *fallback_index != primary_index
+                            && (!extensible || fallback_variant.discriminator_values.contains(tag))
+                    })
+                    .peekable();
+                if extensible && fallback_branches.peek().is_none() {
+                    deserialize_arms.push(quote! {
+                        #tag => serde_json::from_value::<#payload>(value)
+                            .map(Self::#variant_name)
+                            .map_err(serde::de::Error::custom),
+                    });
+                    continue;
+                }
+                let fallback_attempts = fallback_branches.map(
+                    |(_, (_, fallback_name, fallback_payload))| {
                         if exclusive {
-                            Some(quote! {
+                            quote! {
                                 if let Ok(payload) =
                                     serde_json::from_value::<#fallback_payload>(value.clone())
                                 {
@@ -3532,15 +3596,15 @@ impl CodeGenerator {
                                         stringify!(#fallback_name),
                                     ));
                                 }
-                            })
+                            }
                         } else {
-                            Some(quote! {
+                            quote! {
                                 if let Ok(payload) =
                                     serde_json::from_value::<#fallback_payload>(value.clone())
                                 {
                                     return Ok(Self::#fallback_name(payload));
                                 }
-                            })
+                            }
                         }
                     },
                 );
@@ -3663,6 +3727,7 @@ impl CodeGenerator {
             #derives
             pub enum #enum_name {
                 #(#enum_variants)*
+                #unknown_declaration
             }
 
             impl serde::Serialize for #enum_name {
@@ -3672,6 +3737,7 @@ impl CodeGenerator {
                 {
                     match self {
                         #(#serialize_arms)*
+                        #unknown_serialize
                     }
                 }
             }
@@ -3698,10 +3764,7 @@ impl CodeGenerator {
                     match discriminator {
                         Some(discriminator) => match discriminator {
                             #(#deserialize_arms)*
-                            other => Err(serde::de::Error::custom(format!(
-                                "unknown discriminator value `{other}` for `{}`",
-                                #discriminator_field,
-                            ))),
+                            #unknown_deserialize
                         },
                         None => { #missing_discriminator_fallback }
                     }

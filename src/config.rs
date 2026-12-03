@@ -189,6 +189,8 @@ pub struct ConfigFile {
     /// declares the enum and the API returns values outside the declared set.
     /// Format: `"SchemaName" = true`. Mirror of `nullable_overrides`.
     pub extensible_enums: BTreeMap<String, bool>,
+    /// Per-schema overrides for extensible discriminated unions.
+    pub extensible_unions: BTreeMap<String, bool>,
     pub type_mappings: BTreeMap<String, String>,
     /// Normalized type-mapping configuration.
     ///
@@ -233,6 +235,9 @@ pub struct GeneratorSection {
     /// Make generated object models non-exhaustive and provide constructors.
     #[serde(default)]
     pub non_exhaustive_models: bool,
+    /// Preserve unknown discriminator tags in generated discriminated unions.
+    #[serde(default)]
+    pub extensible_unions: bool,
     /// Additional derives for models and HTTP parameter enums.
     #[serde(default)]
     pub derives: crate::derives::DerivesConfig,
@@ -496,6 +501,8 @@ struct ConfigFileWire {
     #[serde(default)]
     extensible_enums: BTreeMap<String, bool>,
     #[serde(default)]
+    extensible_unions: BTreeMap<String, bool>,
+    #[serde(default)]
     type_mappings: BTreeMap<String, String>,
     #[serde(default)]
     types: Option<crate::type_mapping::TypeMappingConfig>,
@@ -519,6 +526,8 @@ struct GeneratorSectionWire {
     builders: BuildersSection,
     #[serde(default)]
     non_exhaustive_models: bool,
+    #[serde(default)]
+    extensible_unions: bool,
     #[serde(default)]
     derives: crate::derives::DerivesConfig,
     #[serde(default)]
@@ -555,6 +564,7 @@ impl TryFrom<ConfigFileWire> for ConfigFile {
                 bindings_metadata: wire.generator.bindings_metadata,
                 builders: wire.generator.builders,
                 non_exhaustive_models: wire.generator.non_exhaustive_models,
+                extensible_unions: wire.generator.extensible_unions,
                 derives: wire.generator.derives,
             },
             features: wire.features,
@@ -564,6 +574,7 @@ impl TryFrom<ConfigFileWire> for ConfigFile {
             client: wire.client,
             nullable_overrides: wire.nullable_overrides,
             extensible_enums: wire.extensible_enums,
+            extensible_unions: wire.extensible_unions,
             type_mappings: wire.type_mappings,
             types,
         })
@@ -595,6 +606,8 @@ struct ConfigFileRef<'a> {
     client: Option<&'a ClientSection>,
     nullable_overrides: &'a BTreeMap<String, bool>,
     extensible_enums: &'a BTreeMap<String, bool>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    extensible_unions: &'a BTreeMap<String, bool>,
     type_mappings: &'a BTreeMap<String, String>,
 }
 
@@ -611,6 +624,7 @@ struct GeneratorSectionRef<'a> {
     bindings_metadata: Option<&'a str>,
     builders: &'a BuildersSection,
     non_exhaustive_models: bool,
+    extensible_unions: bool,
     derives: &'a crate::derives::DerivesConfig,
     types: &'a crate::type_mapping::TypeMappingConfig,
 }
@@ -631,6 +645,7 @@ impl Serialize for ConfigFile {
                 bindings_metadata: self.generator.bindings_metadata.as_deref(),
                 builders: &self.generator.builders,
                 non_exhaustive_models: self.generator.non_exhaustive_models,
+                extensible_unions: self.generator.extensible_unions,
                 derives: &self.generator.derives,
                 types: &self.types,
             },
@@ -641,6 +656,7 @@ impl Serialize for ConfigFile {
             client: self.client.as_ref(),
             nullable_overrides: &self.nullable_overrides,
             extensible_enums: &self.extensible_enums,
+            extensible_unions: &self.extensible_unions,
             type_mappings: &self.type_mappings,
         }
         .serialize(serializer)
@@ -1049,6 +1065,8 @@ impl ConfigFile {
             streaming_config,
             nullable_field_overrides: self.nullable_overrides,
             extensible_enum_overrides: self.extensible_enums,
+            extensible_union_overrides: self.extensible_unions,
+            extensible_unions: self.generator.extensible_unions,
             schema_extensions: self.generator.schema_extensions,
             overlays: self.generator.overlays,
             effective_spec: self.generator.effective_spec,

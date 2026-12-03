@@ -493,6 +493,7 @@ fn generator_section_retains_standalone_serde_compatibility() {
         bindings_metadata: None,
         builders: BuildersSection::default(),
         non_exhaustive_models: false,
+        extensible_unions: true,
         derives: Default::default(),
     };
 
@@ -503,6 +504,7 @@ fn generator_section_retains_standalone_serde_compatibility() {
     assert_eq!(reparsed.module_name, section.module_name);
     assert_eq!(reparsed.schema_extensions, section.schema_extensions);
     assert_eq!(reparsed.builders, section.builders);
+    assert!(reparsed.extensible_unions);
 }
 
 #[test]
