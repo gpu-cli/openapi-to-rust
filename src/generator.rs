@@ -5,7 +5,7 @@ use crate::{
 };
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 /// Parse a Rust type string (possibly with generics, e.g.
@@ -140,12 +140,9 @@ pub struct GeneratorConfig {
     /// Fields that should be treated as nullable even if not marked in the spec
     /// Format: "SchemaName.fieldName" -> true
     pub nullable_field_overrides: BTreeMap<String, bool>,
-    /// String-enum schemas that should be rendered as extensible (with a
-    /// `Custom(String)` fallback variant) instead of closed enums. Useful when
-    /// the spec declares a fixed set of values but the API actually returns
-    /// values outside that set (real-world drift: Cloudflare's r2_bucket_location
-    /// declares lowercase but returns uppercase).
-    /// Format: "SchemaName" -> true
+    /// Preserve unknown strings in closed enums with multiple values.
+    pub extensible_enums: bool,
+    /// Per-enum overrides by schema name or generated Rust name.
     pub extensible_enum_overrides: BTreeMap<String, bool>,
     /// Preserve unknown string tags in unions that dispatch on a discriminator.
     pub extensible_unions: bool,
@@ -180,6 +177,8 @@ pub struct GeneratorConfig {
     pub builders: crate::config::BuildersSection,
     /// Generate extensible object models with construction methods.
     pub non_exhaustive_models: bool,
+    /// Mark generated string and union model enums as non-exhaustive.
+    pub non_exhaustive_enums: bool,
     /// Additional derives for models and HTTP parameter enums.
     pub derives: crate::derives::DerivesConfig,
     /// Opt-in server codegen scope. `None` ⇒ emit no server code.
@@ -202,6 +201,7 @@ impl Default for GeneratorConfig {
             type_mappings: default_type_mappings(),
             streaming_config: None,
             nullable_field_overrides: BTreeMap::new(),
+            extensible_enums: false,
             extensible_enum_overrides: BTreeMap::new(),
             extensible_unions: false,
             extensible_union_overrides: BTreeMap::new(),
@@ -218,6 +218,7 @@ impl Default for GeneratorConfig {
             types: crate::type_mapping::TypeMappingConfig::default(),
             builders: crate::config::BuildersSection::default(),
             non_exhaustive_models: false,
+            non_exhaustive_enums: false,
             derives: crate::derives::DerivesConfig::default(),
             server: None,
             client: None,
@@ -2164,29 +2165,35 @@ impl CodeGenerator {
             }
             SchemaType::StringEnum { values } => {
                 let ext = analysis.enum_extensions.get(&schema.name);
-                // [extensible_enums] override: opt a closed string-enum into an
-                // extensible enum when the spec is known to lag the API (e.g.
-                // Cloudflare R2 returning "WNAM" against a lowercase-only enum).
-                // Accept either the raw spec name (e.g. "r2_bucket_location")
-                // or the rendered Rust type name (e.g. "R2BucketLocation") so
-                // users can write whichever they see in the generated code.
                 let rust_name = self.to_rust_type_name(&schema.name);
-                let force_extensible = self
+                let extensible = self
                     .config
                     .extensible_enum_overrides
                     .get(&schema.name)
                     .or_else(|| self.config.extensible_enum_overrides.get(&rust_name))
                     .copied()
-                    .unwrap_or(false);
-                if force_extensible {
-                    self.generate_extensible_enum(schema, values, ext, type_context)
+                    // Keep literal tags closed so untagged unions still select
+                    // the intended branch.
+                    .unwrap_or_else(|| {
+                        self.config.extensible_enums
+                            && values.len() > 1
+                            && schema.original.get("const").is_none()
+                    });
+                if extensible {
+                    self.generate_extensible_enum(
+                        schema,
+                        values,
+                        ext,
+                        Self::string_enum_default(schema, values),
+                        type_context,
+                    )
                 } else {
                     self.generate_string_enum(schema, values, ext)
                 }
             }
             SchemaType::ExtensibleEnum { known_values } => {
                 let ext = analysis.enum_extensions.get(&schema.name);
-                self.generate_extensible_enum(schema, known_values, ext, type_context)
+                self.generate_extensible_enum(schema, known_values, ext, None, type_context)
             }
             SchemaType::Object {
                 properties,
@@ -2329,11 +2336,57 @@ impl CodeGenerator {
         })
     }
 
+    fn non_exhaustive_enum_attr(&self) -> Option<TokenStream> {
+        self.config
+            .non_exhaustive_enums
+            .then(|| quote! { #[non_exhaustive] })
+    }
+
+    fn string_enum_default(
+        schema: &crate::analysis::AnalyzedSchema,
+        values: &[String],
+    ) -> Option<usize> {
+        match schema.default.as_ref().and_then(serde_json::Value::as_str) {
+            Some(default) => values.iter().position(|value| value == default),
+            None => (!values.is_empty()).then_some(0),
+        }
+    }
+
+    fn string_enum_variant_names(
+        &self,
+        values: &[String],
+        ext: Option<&crate::analysis::EnumExtensions>,
+        mut used: HashSet<String>,
+    ) -> Vec<syn::Ident> {
+        let varnames_override = ext
+            .filter(|_| self.config.types.x_enum_varnames_enabled())
+            .map(|e| &e.varnames)
+            .filter(|v| !v.is_empty() && v.len() == values.len());
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                let base = match varnames_override {
+                    Some(names) => names[i].clone(),
+                    None => self.to_rust_enum_variant(value),
+                };
+                let mut name = base.clone();
+                let mut suffix = 2;
+                while !used.insert(name.clone()) {
+                    name = numbered_variant_name(&base, suffix);
+                    suffix += 1;
+                }
+                format_ident!("{name}")
+            })
+            .collect()
+    }
+
     fn generate_extensible_enum(
         &self,
         schema: &crate::analysis::AnalyzedSchema,
         known_values: &[String],
         ext: Option<&crate::analysis::EnumExtensions>,
+        default_variant: Option<usize>,
         type_context: &TypeGenerationContext<'_>,
     ) -> Result<TokenStream> {
         let enum_name = format_ident!("{}", self.to_rust_type_name(&schema.name));
@@ -2344,36 +2397,21 @@ impl CodeGenerator {
             TokenStream::new()
         };
 
-        // Q2.6: pre-resolve variant idents from x-enum-varnames when
-        // available + length-matched + toggle on. Same fallback rule
-        // as generate_string_enum.
-        let varnames_override: Option<&Vec<String>> = ext
-            .filter(|_| self.config.types.x_enum_varnames_enabled())
-            .map(|e| &e.varnames)
-            .filter(|v| !v.is_empty() && v.len() == known_values.len());
         let descriptions_override: Option<&Vec<String>> = ext
             .filter(|_| self.config.types.x_enum_descriptions_enabled())
             .map(|e| &e.descriptions)
             .filter(|v| !v.is_empty() && v.len() == known_values.len());
 
-        let variant_ident_for = |index: usize, value: &str| -> proc_macro2::Ident {
-            let name = match varnames_override {
-                Some(v) => v[index].clone(),
-                None => self.to_rust_enum_variant(value),
-            };
-            format_ident!("{}", name)
-        };
+        // Reserve the fallback name so adding a known "custom" wire value
+        // cannot rename the existing fallback in a downstream SDK.
+        let variant_names =
+            self.string_enum_variant_names(known_values, ext, HashSet::from(["Custom".into()]));
 
         if let Some(metadata) = type_context.enum_wire_names {
-            let mut variants: BTreeMap<_, _> = known_values
+            let mut variants: BTreeMap<_, _> = variant_names
                 .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    (
-                        variant_ident_for(index, value).to_string(),
-                        Some(value.clone()),
-                    )
-                })
+                .zip(known_values)
+                .map(|(name, value)| (name.to_string(), Some(value.clone())))
                 .collect();
             variants.insert("Custom".to_string(), None);
             metadata
@@ -2385,48 +2423,43 @@ impl CodeGenerator {
         // 1. Create a regular enum with known variants + Custom
         // 2. Implement custom serialization/deserialization
 
-        let known_variants = known_values.iter().enumerate().map(|(i, value)| {
-            let variant_ident = variant_ident_for(i, value);
+        let known_variants = variant_names.iter().enumerate().map(|(i, variant_ident)| {
             let doc = descriptions_override
                 .map(|d| {
                     let s = self.sanitize_doc_comment(&d[i]);
                     quote! { #[doc = #s] }
                 })
                 .unwrap_or_default();
+            let default = (default_variant == Some(i)).then(|| quote! { #[default] });
             quote! {
                 #doc
+                #default
                 #variant_ident,
             }
         });
 
-        let match_arms_de = known_values.iter().enumerate().map(|(i, value)| {
-            let variant_ident = variant_ident_for(i, value);
-            quote! {
-                #value => Ok(#enum_name::#variant_ident),
-            }
-        });
+        let match_arms_de = variant_names
+            .iter()
+            .zip(known_values)
+            .map(|(variant_ident, value)| quote! { #value => Ok(#enum_name::#variant_ident), });
 
-        let match_arms_ser = known_values.iter().enumerate().map(|(i, value)| {
-            let variant_ident = variant_ident_for(i, value);
-            quote! {
-                #enum_name::#variant_ident => #value,
-            }
-        });
+        let match_arms_ser = variant_names
+            .iter()
+            .zip(known_values)
+            .map(|(variant_ident, value)| quote! { #enum_name::#variant_ident => #value, });
 
-        let derives = if self.config.enable_specta {
-            quote! {
-                #[derive(Debug, Clone, PartialEq, Eq)]
-                #[cfg_attr(feature = "specta", derive(specta::Type))]
-            }
-        } else {
-            quote! {
-                #[derive(Debug, Clone, PartialEq, Eq)]
-            }
-        };
+        let default_derive = default_variant.map(|_| quote! { , Default });
+        let specta = self
+            .config
+            .enable_specta
+            .then(|| quote! { #[cfg_attr(feature = "specta", derive(specta::Type))] });
+        let non_exhaustive = self.non_exhaustive_enum_attr();
 
         Ok(quote! {
             #doc_comment
-            #derives
+            #[derive(Debug, Clone, PartialEq, Eq #default_derive)]
+            #specta
+            #non_exhaustive
             pub enum #enum_name {
                 #(#known_variants)*
                 /// Custom or unknown model identifier
@@ -2486,29 +2519,7 @@ impl CodeGenerator {
     ) -> Result<TokenStream> {
         let enum_name = format_ident!("{}", self.to_rust_type_name(&schema.name));
 
-        // Determine which variant should be the default. The spec's `default`
-        // may not exactly match any enum value (telnyx has
-        // `default: "en"` on a language enum that lists `en-US`, `en-AU`,
-        // … — no exact match). When that happens, drop the `Default` derive
-        // entirely instead of emitting it on an enum where no variant has
-        // `#[default]` (E0665).
-        let default_value = schema
-            .default
-            .as_ref()
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let has_default_match = match &default_value {
-            Some(d) => values.iter().any(|v| v == d),
-            None => !values.is_empty(),
-        };
-
-        // Q2.6: x-enum-varnames overrides the default heuristic when
-        // present, length-matched, and the toggle is on. Falls back
-        // to the to_rust_enum_variant heuristic otherwise.
-        let varnames_override: Option<&Vec<String>> = ext
-            .filter(|_| self.config.types.x_enum_varnames_enabled())
-            .map(|e| &e.varnames)
-            .filter(|v| !v.is_empty() && v.len() == values.len());
+        let default_variant = Self::string_enum_default(schema, values);
         let descriptions_override: Option<&Vec<String>> = ext
             .filter(|_| self.config.types.x_enum_descriptions_enabled())
             .map(|e| &e.descriptions)
@@ -2520,27 +2531,13 @@ impl CodeGenerator {
         // collisions `2`, `3`, … while preserving the first occurrence's
         // name, and keeping each variant's `#[serde(rename)]` pointed at the
         // original wire string.
-        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let variant_pairs: Vec<(syn::Ident, &String, bool, Option<String>)> = values
-            .iter()
+        let variant_names = self.string_enum_variant_names(values, ext, HashSet::new());
+        let variant_pairs: Vec<_> = variant_names
+            .into_iter()
+            .zip(values)
             .enumerate()
-            .map(|(i, value)| {
-                let base = match varnames_override {
-                    Some(v) => v[i].clone(),
-                    None => self.to_rust_enum_variant(value),
-                };
-                let mut variant_name = base.clone();
-                let mut suffix = 2;
-                while !used.insert(variant_name.clone()) {
-                    variant_name = numbered_variant_name(&base, suffix);
-                    suffix += 1;
-                }
-                let variant_ident = format_ident!("{}", variant_name);
-                let is_default = if let Some(ref default) = default_value {
-                    value == default
-                } else {
-                    i == 0
-                };
+            .map(|(i, (variant_ident, value))| {
+                let is_default = default_variant == Some(i);
                 let description = descriptions_override.map(|d| d[i].clone());
                 (variant_ident, value, is_default, description)
             })
@@ -2596,7 +2593,7 @@ impl CodeGenerator {
 
         // Generate derives with optional Specta support. Drop `Default` if
         // no variant ends up tagged `#[default]` (would trigger E0665).
-        let derives = match (self.config.enable_specta, has_default_match) {
+        let derives = match (self.config.enable_specta, default_variant.is_some()) {
             (true, true) => quote! {
                 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
                 #[cfg_attr(feature = "specta", derive(specta::Type))]
@@ -2613,9 +2610,11 @@ impl CodeGenerator {
             },
         };
 
+        let non_exhaustive = self.non_exhaustive_enum_attr();
         Ok(quote! {
             #doc_comment
             #derives
+            #non_exhaustive
             pub enum #enum_name {
                 #(#variants)*
             }
@@ -3722,9 +3721,11 @@ impl CodeGenerator {
             }
         };
 
+        let non_exhaustive = self.non_exhaustive_enum_attr();
         Ok(quote! {
             #doc_comment
             #derives
+            #non_exhaustive
             pub enum #enum_name {
                 #(#enum_variants)*
                 #unknown_declaration
@@ -3835,6 +3836,7 @@ impl CodeGenerator {
         analysis: &crate::analysis::SchemaAnalysis,
     ) -> Result<TokenStream> {
         let enum_name = format_ident!("{}", self.to_rust_type_name(&schema.name));
+        let non_exhaustive = self.non_exhaustive_enum_attr();
 
         // Generate meaningful variant names based on type names
         let mut used_variant_names = std::collections::HashSet::new();
@@ -4238,6 +4240,7 @@ impl CodeGenerator {
             return Ok(quote! {
                 #doc_comment
                 #derives
+                #non_exhaustive
                 pub enum #enum_name {
                     #(#variant_declarations)*
                 }
@@ -4286,6 +4289,7 @@ impl CodeGenerator {
         Ok(quote! {
             #doc_comment
             #derives
+            #non_exhaustive
             pub enum #enum_name {
                 #(#variant_declarations)*
             }

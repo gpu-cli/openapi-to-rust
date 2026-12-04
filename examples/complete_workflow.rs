@@ -312,6 +312,7 @@ fn demonstrate_rust_api(
         type_mappings: std::collections::BTreeMap::new(),
         streaming_config: None,
         nullable_field_overrides: std::collections::BTreeMap::new(),
+        extensible_enums: false,
         extensible_enum_overrides: std::collections::BTreeMap::new(),
         extensible_unions: false,
         extensible_union_overrides: std::collections::BTreeMap::new(),
@@ -324,6 +325,7 @@ fn demonstrate_rust_api(
         types: openapi_to_rust::TypeMappingConfig::default(),
         builders: openapi_to_rust::config::BuildersSection::default(),
         non_exhaustive_models: false,
+        non_exhaustive_enums: false,
         server: None,
         client: None,
     };

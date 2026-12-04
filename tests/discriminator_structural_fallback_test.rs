@@ -388,6 +388,165 @@ fn extensible_union_runtime() {
     run_generated_tests("extensible-discriminated-unions-smoke", &generated);
 }
 
+#[test]
+fn enum_evolution_options_preserve_singleton_tags_and_known_string_values() {
+    let spec = json!({
+        "openapi": "3.1.0",
+        "info": { "title": "enum evolution", "version": "1" },
+        "paths": {},
+        "components": { "schemas": {
+            "Status": {
+                "type": "string",
+                "enum": ["custom", "queued", "running", "Running"],
+                "default": "queued"
+            },
+            "closed_status": { "type": "string", "enum": ["queued", "running"] },
+            "OtherTag": { "type": "string", "const": "other" },
+            "OpenStatus": { "anyOf": [{ "const": "ready" }, { "type": "string" }] },
+            "TextSchema": {
+                "type": "object",
+                "properties": { "type": { "type": "string", "enum": ["text"] } }
+            },
+            "AutoSchema": {
+                "type": "object",
+                "properties": { "type": { "type": "string", "enum": ["auto"] } }
+            },
+            "OutputSchema": {
+                "anyOf": [
+                    { "$ref": "#/components/schemas/TextSchema" },
+                    { "$ref": "#/components/schemas/AutoSchema" },
+                    { "type": "string" }
+                ]
+            },
+            "ExclusiveOutput": {
+                "oneOf": [
+                    { "$ref": "#/components/schemas/TextSchema" },
+                    { "type": "integer" }
+                ]
+            },
+            "TaggedPrimary": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": { "kind": { "type": "string", "const": "primary" } }
+            },
+            "TaggedSecondary": {
+                "type": "object",
+                "required": ["kind"],
+                "properties": { "kind": { "type": "string", "const": "secondary" } }
+            },
+            "TaggedOutput": {
+                "oneOf": [
+                    { "$ref": "#/components/schemas/TaggedPrimary" },
+                    { "$ref": "#/components/schemas/TaggedSecondary" }
+                ],
+                "discriminator": { "propertyName": "kind", "mapping": {
+                    "primary": "#/components/schemas/TaggedPrimary",
+                    "secondary": "#/components/schemas/TaggedSecondary"
+                } }
+            }
+        } }
+    });
+    let base = r#"[generator]
+spec_path = "openapi.json"
+output_dir = "src/generated"
+module_name = "api"
+"#;
+    let generate = |config: &str| {
+        let config: ConfigFile = toml::from_str(config).unwrap();
+        let config: ConfigFile = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        let mut analysis = SchemaAnalyzer::new(spec.clone())
+            .unwrap()
+            .analyze()
+            .unwrap();
+        CodeGenerator::new(config.into_generator_config())
+            .generate(&mut analysis)
+            .unwrap()
+    };
+    let baseline = generate(&format!("{base}[features]"));
+    assert!(!baseline.contains("#[non_exhaustive]"));
+    assert!(baseline.contains("#[serde(rename = \"custom\")]\n    Custom,"));
+    let mut generated = generate(&format!(
+        "{base}non_exhaustive_enums = true\nextensible_enums = true\n\
+         [features]\n[extensible_enums]\nClosedStatus = false\nOtherTag = true\nOpenStatus = false"
+    ));
+
+    let file = syn::parse_file(&generated).unwrap();
+    for item in file.items {
+        match item {
+            syn::Item::Enum(item) => assert!(
+                item.attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("non_exhaustive")),
+                "{} is exhaustive",
+                item.ident
+            ),
+            syn::Item::Struct(item) => assert!(
+                !item
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("non_exhaustive")),
+                "{} is non-exhaustive",
+                item.ident
+            ),
+            _ => {}
+        }
+    }
+    assert!(generated.contains("pub enum TaggedOutput"));
+    assert!(generated.contains("pub enum ExclusiveOutput"));
+    generated.push_str(
+        r#"
+/// ```compile_fail
+/// use enum_evolution_smoke::ClosedStatus;
+/// fn is_queued(status: ClosedStatus) -> bool {
+///     match status {
+///         ClosedStatus::Queued => true,
+///         ClosedStatus::Running => false,
+///     }
+/// }
+/// ```
+///
+/// ```
+/// use enum_evolution_smoke::ClosedStatus;
+/// fn is_queued(status: ClosedStatus) -> bool {
+///     match status {
+///         ClosedStatus::Queued => true,
+///         _ => false,
+///     }
+/// }
+/// assert!(is_queued(ClosedStatus::Queued));
+/// ```
+pub struct DownstreamMatch;
+
+#[test]
+fn string_values_and_union_tags_round_trip() {
+    use serde_json::{from_value, json, to_value};
+
+    let wire = json!({"type": "auto"});
+    let output: OutputSchema = from_value(wire.clone()).unwrap();
+    assert!(matches!(output, OutputSchema::Auto(_)));
+    assert_eq!(to_value(output).unwrap(), wire);
+    assert!(from_value::<OutputSchema>(json!({"type": "unexpected"})).is_err());
+    assert!(from_value::<TaggedPrimary>(json!({"kind": "unexpected"})).is_err());
+    assert!(from_value::<ClosedStatus>(json!("paused")).is_err());
+
+    assert_eq!(Status::default(), Status::Queued);
+    for (wire, variant) in [
+        ("custom", Status::Custom2),
+        ("running", Status::Running),
+        ("Running", Status::Running2),
+        ("paused", Status::Custom("paused".into())),
+    ] {
+        assert_eq!(from_value::<Status>(json!(wire)).unwrap(), variant);
+        assert_eq!(to_value(variant).unwrap(), json!(wire));
+    }
+    assert_eq!(from_value::<OtherTag>(json!("new")).unwrap(), OtherTag::Custom("new".into()));
+    assert_eq!(from_value::<OpenStatus>(json!("new")).unwrap(), OpenStatus::Custom("new".into()));
+}
+"#,
+    );
+    run_generated_tests("enum-evolution-smoke", &generated);
+}
+
 fn run_generated_tests(name: &str, generated: &str) {
     let temp = tempfile::TempDir::new().expect("temporary scratch crate");
     fs::write(

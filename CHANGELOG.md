@@ -6,6 +6,14 @@ when correcting output that was wrong or incomplete on the wire.
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in `generator.non_exhaustive_enums` marks generated string and union
+  model enums as non-exhaustive for downstream Rust matches (#125).
+- Opt-in `generator.extensible_enums` preserves unknown strings in multi-value
+  enums. Named overrides can keep individual enums closed or open singleton
+  enums and const tags (#126).
+
 ## [0.26.0] - 2026-12-02
 
 ### Added

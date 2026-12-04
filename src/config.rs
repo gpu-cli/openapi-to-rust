@@ -184,10 +184,7 @@ pub struct ConfigFile {
     /// Optional HTTP-client operation scope. Absent means all operations.
     pub client: Option<ClientSection>,
     pub nullable_overrides: BTreeMap<String, bool>,
-    /// Force a closed string-enum schema to be rendered as an extensible enum
-    /// (with a `Custom(String)` fallback variant). Use when the spec under-
-    /// declares the enum and the API returns values outside the declared set.
-    /// Format: `"SchemaName" = true`. Mirror of `nullable_overrides`.
+    /// Per-schema overrides for extensible closed string enums.
     pub extensible_enums: BTreeMap<String, bool>,
     /// Per-schema overrides for extensible discriminated unions.
     pub extensible_unions: BTreeMap<String, bool>,
@@ -235,6 +232,12 @@ pub struct GeneratorSection {
     /// Make generated object models non-exhaustive and provide constructors.
     #[serde(default)]
     pub non_exhaustive_models: bool,
+    /// Mark generated string and union model enums as non-exhaustive.
+    #[serde(default)]
+    pub non_exhaustive_enums: bool,
+    /// Preserve unknown strings in closed enums with multiple values.
+    #[serde(default)]
+    pub extensible_enums: bool,
     /// Preserve unknown discriminator tags in generated discriminated unions.
     #[serde(default)]
     pub extensible_unions: bool,
@@ -527,6 +530,10 @@ struct GeneratorSectionWire {
     #[serde(default)]
     non_exhaustive_models: bool,
     #[serde(default)]
+    non_exhaustive_enums: bool,
+    #[serde(default)]
+    extensible_enums: bool,
+    #[serde(default)]
     extensible_unions: bool,
     #[serde(default)]
     derives: crate::derives::DerivesConfig,
@@ -564,6 +571,8 @@ impl TryFrom<ConfigFileWire> for ConfigFile {
                 bindings_metadata: wire.generator.bindings_metadata,
                 builders: wire.generator.builders,
                 non_exhaustive_models: wire.generator.non_exhaustive_models,
+                non_exhaustive_enums: wire.generator.non_exhaustive_enums,
+                extensible_enums: wire.generator.extensible_enums,
                 extensible_unions: wire.generator.extensible_unions,
                 derives: wire.generator.derives,
             },
@@ -624,6 +633,8 @@ struct GeneratorSectionRef<'a> {
     bindings_metadata: Option<&'a str>,
     builders: &'a BuildersSection,
     non_exhaustive_models: bool,
+    non_exhaustive_enums: bool,
+    extensible_enums: bool,
     extensible_unions: bool,
     derives: &'a crate::derives::DerivesConfig,
     types: &'a crate::type_mapping::TypeMappingConfig,
@@ -645,6 +656,8 @@ impl Serialize for ConfigFile {
                 bindings_metadata: self.generator.bindings_metadata.as_deref(),
                 builders: &self.generator.builders,
                 non_exhaustive_models: self.generator.non_exhaustive_models,
+                non_exhaustive_enums: self.generator.non_exhaustive_enums,
+                extensible_enums: self.generator.extensible_enums,
                 extensible_unions: self.generator.extensible_unions,
                 derives: &self.generator.derives,
                 types: &self.types,
@@ -1065,6 +1078,7 @@ impl ConfigFile {
             streaming_config,
             nullable_field_overrides: self.nullable_overrides,
             extensible_enum_overrides: self.extensible_enums,
+            extensible_enums: self.generator.extensible_enums,
             extensible_union_overrides: self.extensible_unions,
             extensible_unions: self.generator.extensible_unions,
             schema_extensions: self.generator.schema_extensions,
@@ -1080,6 +1094,7 @@ impl ConfigFile {
             types,
             builders: self.generator.builders,
             non_exhaustive_models: self.generator.non_exhaustive_models,
+            non_exhaustive_enums: self.generator.non_exhaustive_enums,
             derives: self.generator.derives,
             server: self.server,
             client: self.client,

@@ -550,7 +550,7 @@ pub enum ToolChoiceParam {
 
 ### Extensible enums (with `Custom(String)` fallback)
 
-When the spec declares an `anyOf` of `const` strings plus an open `string` branch (or you opt in via `[extensible_enums]`, see below), the enum has a `Custom(String)` arm so unknown values still deserialize:
+When the spec declares an `anyOf` of `const` strings plus an open `string` branch, or you enable the extensible enum setting, the enum has a `Custom(String)` arm so unknown values still deserialize:
 
 ```rust
 pub enum Model {
@@ -788,16 +788,29 @@ When a spec marks a field as required + non-nullable but the API actually return
 "Response.error" = true
 ```
 
-### `extensible_enums` — force a closed enum to accept unknown values
+### Extensible string enums
 
-When the spec declares a fixed enum but the API actually returns values outside the set (real-world drift). Renders the enum with a `Custom(String)` fallback variant. Accepts either the raw spec name or the rendered Rust type name.
+Set `extensible_enums = true` in your existing `[generator]` section to let
+closed string enums with multiple values accept unknown strings. Unknown values
+deserialize into `Custom(String)` and serialize back to the original string.
+Known values that would generate the name `Custom` receive a numeric suffix
+so the fallback keeps its name.
+Single-value enums and `const` tags stay closed so untagged unions can still
+distinguish their branches.
+
+Use `[extensible_enums]` to override this setting for a closed enum by schema
+name or generated Rust type name. A `true` entry can open a singleton and a
+`false` entry keeps a closed enum closed. The global setting is off by default.
 
 ```toml
+[generator]
+# Add to your existing generator settings.
+extensible_enums = true
+
 [extensible_enums]
 # CF spec declares lowercase ["apac", ..., "wnam"] but the API returns "WNAM".
 "R2BucketLocation" = true
-# OpenAI spec declares ["in-memory", "24h"] but the API returns "in_memory".
-"ModelResponsePropertiesPromptCacheRetention" = true
+Status = false
 ```
 
 ### Extensible discriminated unions
@@ -860,6 +873,16 @@ Enabling this option changes the Rust API for existing generated clients, but
 does not alter their serialized form. It does not make other schema changes
 compatible: required fields, field types, enum variants, operation signatures,
 and naming collisions may still change the Rust or wire API.
+
+### Non-exhaustive model enums
+
+Set `non_exhaustive_enums = true` in your existing `[generator]` section to
+mark generated string enums and `oneOf` and `anyOf` union enums with
+`#[non_exhaustive]`. Downstream crates must include a wildcard arm when
+matching these enums, so regeneration can add variants without breaking
+those matches. The setting is off by default. It controls Rust matching
+independently of `extensible_enums` and `extensible_unions`, which control
+deserialization of unknown values.
 
 ### `[generator.builders]` — additive operation builders
 
