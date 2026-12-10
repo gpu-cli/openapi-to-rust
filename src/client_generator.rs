@@ -1847,9 +1847,12 @@ impl CodeGenerator {
             param.name, param.location
         );
 
+        let non_exhaustive = self.non_exhaustive_enum_attr();
+
         quote! {
             #[doc = #doc]
             #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+            #non_exhaustive
             pub enum #enum_ident {
                 #(#variants)*
             }
@@ -1908,9 +1911,12 @@ impl CodeGenerator {
             op.operation_id
         );
 
+        let non_exhaustive = self.non_exhaustive_enum_attr();
+
         Some(quote! {
             #[doc = #doc]
             #[derive(Debug, Clone)]
+            #non_exhaustive
             pub enum #enum_ident {
                 #(#variant_decls,)*
             }
