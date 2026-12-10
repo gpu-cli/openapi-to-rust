@@ -14,6 +14,13 @@ when correcting output that was wrong or incomplete on the wire.
   enums. Named overrides can keep individual enums closed or open singleton
   enums and const tags (#126).
 
+### Fixed
+
+- With request validation enabled, generated Axum multipart handlers reject
+  malformed, oversized, and non-multipart requests with the documented
+  `application/problem+json` profile. A part that exceeds the body limit is now
+  `413`, not `400` (#129).
+
 ## [0.26.0] - 2026-12-02
 
 ### Added

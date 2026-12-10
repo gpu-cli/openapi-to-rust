@@ -2015,6 +2015,63 @@ impl<'a> ServerCodegen<'a> {
                     ));
                 };
                 let plans = self.multipart_field_plans(validation_schema)?;
+                // The problem helpers exist only with request validation enabled.
+                let problem_rejections = validation_bundle.is_some();
+                let malformed = |message: &str| {
+                    if problem_rejections {
+                        quote! { super::validation::malformed_request() }
+                    } else {
+                        quote! { (::axum::http::StatusCode::BAD_REQUEST, #message) }
+                    }
+                };
+                // Axum reports a part that ran past the body limit as 413.
+                let read_failed = |message: &str| {
+                    if problem_rejections {
+                        quote! {
+                            Err(error) => return ::axum::response::IntoResponse::into_response(
+                                if error.status() == ::axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                                    super::validation::request_body_too_large()
+                                } else {
+                                    super::validation::malformed_request()
+                                }
+                            ),
+                        }
+                    } else {
+                        quote! {
+                            Err(_) => return ::axum::response::IntoResponse::into_response(
+                                (::axum::http::StatusCode::BAD_REQUEST, #message)
+                            ),
+                        }
+                    }
+                };
+                let not_multipart = if problem_rejections {
+                    quote! { super::validation::unsupported_media_type() }
+                } else {
+                    quote! { (::axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid multipart request") }
+                };
+                let read_invalid_multipart_field = read_failed("invalid multipart field");
+                let read_invalid_multipart_text_field = read_failed("invalid multipart text field");
+                let read_invalid_multipart_integer_field =
+                    read_failed("invalid multipart integer field");
+                let read_invalid_multipart_unsigned_integer_field =
+                    read_failed("invalid multipart unsigned integer field");
+                let read_invalid_multipart_number_field =
+                    read_failed("invalid multipart number field");
+                let read_invalid_multipart_boolean_field =
+                    read_failed("invalid multipart boolean field");
+                let read_malformed_multipart_request = read_failed("malformed multipart request");
+                let rejected_invalid_multipart_text_field =
+                    malformed("invalid multipart text field");
+                let rejected_invalid_multipart_integer_field =
+                    malformed("invalid multipart integer field");
+                let rejected_invalid_multipart_unsigned_integer_field =
+                    malformed("invalid multipart unsigned integer field");
+                let rejected_invalid_multipart_number_field =
+                    malformed("invalid multipart number field");
+                let rejected_invalid_multipart_boolean_field =
+                    malformed("invalid multipart boolean field");
+                let rejected_multipart_field_has_no_name = malformed("multipart field has no name");
+                let rejected_duplicate_multipart_field = malformed("duplicate multipart field");
                 // The model's file type, under the name the analysis gave it.
                 let multipart_file = format_ident!(
                     "{}",
@@ -2085,7 +2142,7 @@ impl<'a> ServerCodegen<'a> {
                                     match ::std::string::String::from_utf8(bytes.to_vec()) {
                                         Ok(text) => text,
                                         Err(_) => return ::axum::response::IntoResponse::into_response(
-                                            (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart text field")
+                                            #rejected_invalid_multipart_text_field
                                         ),
                                     }
                                 },
@@ -2095,9 +2152,7 @@ impl<'a> ServerCodegen<'a> {
                                 let content_type = field.content_type().map(::std::string::ToString::to_string);
                                 let bytes = match field.bytes().await {
                                     Ok(bytes) => bytes,
-                                    Err(_) => return ::axum::response::IntoResponse::into_response(
-                                        (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart field")
-                                    ),
+                                    #read_invalid_multipart_field
                                 };
                                 #binary_slot = Some(super::super::types::#multipart_file {
                                     content: #content,
@@ -2111,64 +2166,54 @@ impl<'a> ServerCodegen<'a> {
                         MultipartFieldKind::String => quote! {
                             match field.text().await {
                                 Ok(text) => ::serde_json::Value::String(text),
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart text field")
-                                ),
+                                #read_invalid_multipart_text_field
                             }
                         },
                         MultipartFieldKind::Integer => quote! {
                             let text = match field.text().await {
                                 Ok(text) => text,
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart integer field")
-                                ),
+                                #read_invalid_multipart_integer_field
                             };
                             match text.parse::<i64>() {
                                 Ok(value) => ::serde_json::Value::Number(value.into()),
                                 Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart integer field")
+                                    #rejected_invalid_multipart_integer_field
                                 ),
                             }
                         },
                         MultipartFieldKind::UnsignedInteger => quote! {
                             let text = match field.text().await {
                                 Ok(text) => text,
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart unsigned integer field")
-                                ),
+                                #read_invalid_multipart_unsigned_integer_field
                             };
                             match text.parse::<u64>() {
                                 Ok(value) => ::serde_json::Value::Number(value.into()),
                                 Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart unsigned integer field")
+                                    #rejected_invalid_multipart_unsigned_integer_field
                                 ),
                             }
                         },
                         MultipartFieldKind::Number => quote! {
                             let text = match field.text().await {
                                 Ok(text) => text,
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart number field")
-                                ),
+                                #read_invalid_multipart_number_field
                             };
                             match text.parse::<f64>().ok().and_then(::serde_json::Number::from_f64) {
                                 Some(value) => ::serde_json::Value::Number(value),
                                 None => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart number field")
+                                    #rejected_invalid_multipart_number_field
                                 ),
                             }
                         },
                         MultipartFieldKind::Boolean => quote! {
                             let text = match field.text().await {
                                 Ok(text) => text,
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart boolean field")
-                                ),
+                                #read_invalid_multipart_boolean_field
                             };
                             match text.parse::<bool>() {
                                 Ok(value) => ::serde_json::Value::Bool(value),
                                 Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart boolean field")
+                                    #rejected_invalid_multipart_boolean_field
                                 ),
                             }
                         },
@@ -2189,7 +2234,7 @@ impl<'a> ServerCodegen<'a> {
                             let mut multipart = match <::axum::extract::Multipart as ::axum::extract::FromRequest<T>>::from_request(__request, &api).await {
                                 Ok(multipart) => multipart,
                                 Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid multipart request")
+                                    #not_multipart
                                 ),
                             };
                             let mut object = ::serde_json::Map::new();
@@ -2199,19 +2244,17 @@ impl<'a> ServerCodegen<'a> {
                                 let field = match multipart.next_field().await {
                                     Ok(Some(field)) => field,
                                     Ok(None) => break,
-                                    Err(_) => return ::axum::response::IntoResponse::into_response(
-                                        (::axum::http::StatusCode::BAD_REQUEST, "malformed multipart request")
-                                    ),
+                                    #read_malformed_multipart_request
                                 };
                                 let name = match field.name() {
                                     Some(name) => name.to_string(),
                                     None => return ::axum::response::IntoResponse::into_response(
-                                        (::axum::http::StatusCode::BAD_REQUEST, "multipart field has no name")
+                                        #rejected_multipart_field_has_no_name
                                     ),
                                 };
                                 if object.contains_key(&name) {
                                     return ::axum::response::IntoResponse::into_response(
-                                        (::axum::http::StatusCode::BAD_REQUEST, "duplicate multipart field")
+                                        #rejected_duplicate_multipart_field
                                     );
                                 }
                                 let value = match name.as_str() {
