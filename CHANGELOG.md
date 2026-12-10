@@ -14,6 +14,11 @@ when correcting output that was wrong or incomplete on the wire.
   enums. Named overrides can keep individual enums closed or open singleton
   enums and const tags (#126).
 
+### Fixed
+
+- Generated Axum responses answer `500` when a JSON body fails to serialize. The
+  serializer's error text was previously sent with the declared status (#128).
+
 ## [0.26.0] - 2026-12-02
 
 ### Added
