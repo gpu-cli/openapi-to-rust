@@ -3480,28 +3480,31 @@ impl<'a> ServerCodegen<'a> {
             });
 
             if let Some(body) = buffered_body.filter(|_| !raw_success) {
-                let (body_ty, response_body, media_type, wildcard) = match body {
+                // `Json` answers a failed serialization with a 500; the declared
+                // status must not overwrite it.
+                let (body_ty, prepare_body, media_type, wildcard) = match body {
                     OperationResponseBody::Json {
                         schema_name,
                         media_type,
                     } => (
                         self.model_type(&schema_name),
-                        quote! { Json(body) },
+                        quote! {
+                            let body = Json(body).into_response();
+                            if !body.status().is_success() {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            let body = body.into_body();
+                        },
                         media_type,
                         false,
                     ),
                     OperationResponseBody::Text { media_type } => {
-                        (quote! { String }, quote! { body }, media_type, false)
+                        (quote! { String }, quote! {}, media_type, false)
                     }
                     OperationResponseBody::Binary {
                         media_type,
                         wildcard,
-                    } => (
-                        quote! { bytes::Bytes },
-                        quote! { body },
-                        media_type,
-                        wildcard,
-                    ),
+                    } => (quote! { bytes::Bytes }, quote! {}, media_type, wildcard),
                 };
                 if wildcard {
                     if runtime_status {
@@ -3513,7 +3516,8 @@ impl<'a> ServerCodegen<'a> {
                                 if !(#status_guard) {
                                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                                 }
-                                let mut response = (status, #response_body).into_response();
+                                #prepare_body
+                                let mut response = (status, body).into_response();
                                 response.headers_mut().insert(
                                     ::axum::http::header::CONTENT_TYPE,
                                     content_type,
@@ -3528,7 +3532,8 @@ impl<'a> ServerCodegen<'a> {
                         });
                         arms.push(quote! {
                             Self::#variant(content_type, body #headers_binding) => {
-                                let mut response = (#status_expr, #response_body).into_response();
+                                #prepare_body
+                                let mut response = (#status_expr, body).into_response();
                                 response.headers_mut().insert(
                                     ::axum::http::header::CONTENT_TYPE,
                                     content_type,
@@ -3545,7 +3550,8 @@ impl<'a> ServerCodegen<'a> {
                             if !(#status_guard) {
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                             }
-                            let mut response = (status, #response_body).into_response();
+                            #prepare_body
+                            let mut response = (status, body).into_response();
                             let Ok(content_type) = ::axum::http::HeaderValue::from_bytes(#media_type.as_bytes()) else {
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                             };
@@ -3561,7 +3567,8 @@ impl<'a> ServerCodegen<'a> {
                     variants.push(quote! { #variant(#body_ty #headers_field) });
                     arms.push(quote! {
                         Self::#variant(body #headers_binding) => {
-                            let mut response = (#status_expr, #response_body).into_response();
+                            #prepare_body
+                            let mut response = (#status_expr, body).into_response();
                             let Ok(content_type) = ::axum::http::HeaderValue::from_bytes(#media_type.as_bytes()) else {
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                             };
