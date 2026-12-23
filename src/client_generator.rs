@@ -273,6 +273,24 @@ impl CodeGenerator {
             quote! {}
         };
 
+        // Either client can go unused: a spec may have only multipart operations,
+        // or none.
+        let allow_unused_client = has_retry.then(|| quote! { #[allow(dead_code)] });
+        let single_attempt_field = has_retry.then(|| {
+            quote! {
+                // Shares every setting with `http_client` except the retry
+                // middleware, which rejects bodies it cannot replay.
+                #[allow(dead_code)]
+                single_attempt_client: ClientWithMiddleware,
+            }
+        });
+        let request_timeout_field = self.request_timeout_seconds().map(|_| {
+            quote! {
+                #[allow(dead_code)]
+                request_timeout: Option<std::time::Duration>,
+            }
+        });
+
         // Generate the main HttpClient struct
         let client_struct = quote! {
             use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
@@ -286,9 +304,12 @@ impl CodeGenerator {
             pub struct HttpClient {
                 base_url: String,
                 api_key: Option<String>,
+                #allow_unused_client
                 http_client: ClientWithMiddleware,
+                #single_attempt_field
                 custom_headers: BTreeMap<String, String>,
                 max_response_body_bytes: usize,
+                #request_timeout_field
             }
 
             // Buffer a response body while enforcing `limit`, using
@@ -403,6 +424,29 @@ impl CodeGenerator {
             quote! {}
         };
 
+        // The deadline belongs to the client this constructor builds. A client the
+        // caller supplies keeps its own transport settings.
+        let no_timeout = self
+            .request_timeout_seconds()
+            .map(|_| quote! { request_timeout: None, });
+        let with_timeout = |client: TokenStream| match self.request_timeout_seconds() {
+            Some(seconds) => quote! {
+                Self {
+                    request_timeout: Some(std::time::Duration::from_secs(#seconds)),
+                    ..#client
+                }
+            },
+            None => client,
+        };
+        let single_attempt_client = has_retry.then(|| {
+            quote! {
+                let single_attempt_client = client_builder.build();
+                let mut client_builder =
+                    ClientBuilder::from_client(single_attempt_client.clone());
+            }
+        });
+        let single_attempt_init = has_retry.then(|| quote! { single_attempt_client, });
+
         let retry_middleware = if has_retry {
             quote! {
                 if let Some(config) = retry_config {
@@ -456,10 +500,11 @@ impl CodeGenerator {
                 }
             }
         } else {
+            let client = with_timeout(quote! { Self::with_client(reqwest::Client::new()) });
             quote! {
                 /// Create a new HTTP client with default configuration
                 pub fn new() -> Self {
-                    Self::with_client(reqwest::Client::new())
+                    #client
                 }
             }
         };
@@ -469,13 +514,17 @@ impl CodeGenerator {
             let tracing_arg = has_tracing.then(|| quote! { enable_tracing, });
             let default_retry_arg = has_retry.then(|| quote! { None, });
             let default_tracing_arg = has_tracing.then(|| quote! { true, });
+            let configured_client = with_timeout(quote! {
+                Self::with_client_and_config(reqwest::Client::new(), #retry_arg #tracing_arg)
+            });
+            let mutable_builder = has_tracing.then(|| quote! { mut });
 
             quote! {
                 #default_constructor
 
                 /// Create a new HTTP client with custom configuration
                 pub fn with_config(#retry_param #tracing_param) -> Self {
-                    Self::with_client_and_config(reqwest::Client::new(), #retry_arg #tracing_arg)
+                    #configured_client
                 }
 
                 /// Create an HTTP client using a preconfigured reqwest client.
@@ -492,9 +541,10 @@ impl CodeGenerator {
                 ///
                 /// Wraps the supplied client with the generated middleware stack.
                 pub fn with_client_and_config(client: reqwest::Client, #retry_param #tracing_param) -> Self {
-                    let mut client_builder = ClientBuilder::new(client);
+                    let #mutable_builder client_builder = ClientBuilder::new(client);
 
                     #tracing_middleware
+                    #single_attempt_client
                     #retry_middleware
 
                     let http_client = client_builder.build();
@@ -503,8 +553,10 @@ impl CodeGenerator {
                         base_url: #default_base_url,
                         api_key: None,
                         http_client,
+                        #single_attempt_init
                         custom_headers: BTreeMap::new(),
                         max_response_body_bytes: #max_response_body_bytes,
+                        #no_timeout
                     }
                 }
             }
@@ -523,12 +575,22 @@ impl CodeGenerator {
                         base_url: #default_base_url,
                         api_key: None,
                         http_client,
+                        #single_attempt_init
                         custom_headers: BTreeMap::new(),
                         max_response_body_bytes: #max_response_body_bytes,
+                        #no_timeout
                     }
                 }
             }
         }
+    }
+
+    /// The configured `http_client.timeout_seconds`, if any.
+    fn request_timeout_seconds(&self) -> Option<u64> {
+        self.config()
+            .http_client_config
+            .as_ref()
+            .and_then(|http| http.timeout_seconds)
     }
 
     /// Generate builder methods for configuration
@@ -1847,9 +1909,12 @@ impl CodeGenerator {
             param.name, param.location
         );
 
+        let non_exhaustive = self.non_exhaustive_enum_attr();
+
         quote! {
             #[doc = #doc]
             #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+            #non_exhaustive
             pub enum #enum_ident {
                 #(#variants)*
             }
@@ -1908,9 +1973,12 @@ impl CodeGenerator {
             op.operation_id
         );
 
+        let non_exhaustive = self.non_exhaustive_enum_attr();
+
         Some(quote! {
             #[doc = #doc]
             #[derive(Debug, Clone)]
+            #non_exhaustive
             pub enum #enum_ident {
                 #(#variant_decls,)*
             }
@@ -1969,7 +2037,27 @@ impl CodeGenerator {
         } else {
             &plan.method_ident
         };
-        let http_method_call = self.http_method_call(op);
+        // reqwest streams multipart forms, so the retry middleware cannot
+        // clone them for another attempt and would reject the request.
+        let single_attempt = self.config().retry_config.is_some()
+            && matches!(
+                op.request_body,
+                Some(crate::analysis::RequestBodyContent::Multipart { .. })
+            );
+        let http_method_call = self.http_method_call(op, single_attempt);
+        // A total deadline would cut off a live stream, so only calls that
+        // buffer their response get one. reqwest-middleware has no per-request
+        // timeout on wasm32.
+        let apply_timeout = (self.request_timeout_seconds().is_some()
+            && plan.response.consumption == "buffered")
+            .then(|| {
+                quote! {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(timeout) = self.request_timeout {
+                        req = req.timeout(timeout);
+                    }
+                }
+            });
         let path = &op.path;
         let content_type_ident = self.request_content_type_ident(op, "content_type");
         let content_type_header =
@@ -2099,6 +2187,7 @@ impl CodeGenerator {
                 #url_construction
 
                 let mut req = #http_method_call;
+                #apply_timeout
                 #request_content_type_validation
                 #request_body
 
@@ -2902,13 +2991,13 @@ impl CodeGenerator {
         let mut docs: Vec<String> = Vec::new();
         if let Some(s) = &op.summary {
             if !s.is_empty() {
-                docs.push(s.clone());
+                docs.extend(crate::doc_text::doc_safe(s).lines().map(str::to_string));
                 docs.push(String::new());
             }
         }
         if let Some(d) = &op.description {
             if !d.is_empty() {
-                for line in d.lines() {
+                for line in crate::doc_text::doc_safe(d).lines() {
                     docs.push(line.to_string());
                 }
                 docs.push(String::new());
@@ -2950,19 +3039,24 @@ impl CodeGenerator {
     /// Named reqwest methods (`.get`/`.post`/…) are used where available;
     /// OPTIONS and TRACE go through `Client::request(Method::OPTIONS, _)` since
     /// reqwest doesn't expose those as named methods.
-    fn http_method_call(&self, op: &OperationInfo) -> TokenStream {
+    fn http_method_call(&self, op: &OperationInfo, single_attempt: bool) -> TokenStream {
+        let client = if single_attempt {
+            quote! { self.single_attempt_client }
+        } else {
+            quote! { self.http_client }
+        };
         match op.method.to_uppercase().as_str() {
-            "GET" => quote! { self.http_client.get(request_url) },
-            "POST" => quote! { self.http_client.post(request_url) },
-            "PUT" => quote! { self.http_client.put(request_url) },
-            "DELETE" => quote! { self.http_client.delete(request_url) },
-            "PATCH" => quote! { self.http_client.patch(request_url) },
-            "HEAD" => quote! { self.http_client.head(request_url) },
+            "GET" => quote! { #client.get(request_url) },
+            "POST" => quote! { #client.post(request_url) },
+            "PUT" => quote! { #client.put(request_url) },
+            "DELETE" => quote! { #client.delete(request_url) },
+            "PATCH" => quote! { #client.patch(request_url) },
+            "HEAD" => quote! { #client.head(request_url) },
             "OPTIONS" => quote! {
-                self.http_client.request(reqwest::Method::OPTIONS, request_url)
+                #client.request(reqwest::Method::OPTIONS, request_url)
             },
             "TRACE" => quote! {
-                self.http_client.request(reqwest::Method::TRACE, request_url)
+                #client.request(reqwest::Method::TRACE, request_url)
             },
             // D1: 3.2 `QUERY` verb + any custom verb from
             // PathItem.additionalOperations. reqwest's Method::from_bytes
@@ -2971,7 +3065,7 @@ impl CodeGenerator {
             other => {
                 let upper = other.to_string();
                 quote! {
-                    self.http_client.request(
+                    #client.request(
                         reqwest::Method::from_bytes(#upper.as_bytes())
                             .expect("invalid HTTP method"),
                         request_url,

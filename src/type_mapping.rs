@@ -106,6 +106,7 @@ pub enum TypeFeature {
     TimeDate,
     /// `time::Time` via the generated `time_time_format` codec.
     TimeTime,
+    Jiff,
     Iso8601,
     Uuid,
     Bytes,
@@ -135,6 +136,7 @@ impl TypeFeature {
                 "parsing",
                 "macros",
             ]),
+            Self::Jiff => DepRequirement::new("jiff", "1").with_features(&["serde"]),
             Self::Iso8601 => DepRequirement::new("iso8601", "0.6").with_features(&["serde"]),
             Self::Uuid => DepRequirement::new("uuid", "1").with_features(&["serde"]),
             Self::Bytes => DepRequirement::new("bytes", "1").with_features(&["serde"]),
@@ -196,6 +198,24 @@ impl DepRequirement {
         self
     }
 
+    /// Render as a `cargo add` command.
+    pub fn to_cargo_add(&self) -> String {
+        let mut command = format!("cargo add {}@{}", self.crate_name, self.version);
+        if !self.default_features {
+            command.push_str(" --no-default-features");
+        }
+        if !self.features.is_empty() {
+            command.push_str(&format!(" --features {}", self.features.join(",")));
+        }
+        if self.optional {
+            command.push_str(" --optional");
+        }
+        if let Some(target) = self.target {
+            command.push_str(&format!(" --target '{target}'"));
+        }
+        command
+    }
+
     /// Render as a single TOML `[dependencies]` line. Picks the
     /// most compact form that still expresses the required features.
     pub fn to_toml_line(&self) -> String {
@@ -221,6 +241,17 @@ impl DepRequirement {
             format!("{} = {{ {} }}", self.crate_name, attributes.join(", "))
         }
     }
+}
+
+/// Render one shell-copyable `cargo add` command per requirement, equivalent to
+/// the `REQUIRED_DEPS.toml` fragment for the same requirements.
+pub fn cargo_add_commands(deps: &[DepRequirement]) -> Vec<String> {
+    let (global, targeted): (Vec<_>, Vec<_>) = deps.iter().partition(|dep| dep.target.is_none());
+    global
+        .into_iter()
+        .chain(targeted)
+        .map(DepRequirement::to_cargo_add)
+        .collect()
 }
 
 /// Render `REQUIRED_DEPS.toml` content from a sorted set of
@@ -328,6 +359,9 @@ pub fn collect_generated_dep_requirements<'a>(
             TypeFeature::Time
         };
         dependencies.push(feature.dep_requirement());
+    }
+    if uses("jiff::") {
+        dependencies.push(TypeFeature::Jiff.dep_requirement());
     }
     if uses("iso8601::") {
         dependencies.push(TypeFeature::Iso8601.dep_requirement());
@@ -471,24 +505,30 @@ pub fn collect_generated_dep_requirements<'a>(
         dependencies.push(DepRequirement::new("mime", "0.3"));
     }
     if enable_specta {
+        // specta supports jiff 1.x only from rc.29, which also renamed its
+        // features. Other output keeps the older floor and its lower MSRV.
+        let uses_jiff = uses("jiff::");
+        let version = if uses_jiff {
+            "2.0.0-rc.29"
+        } else {
+            "2.0.0-rc.25"
+        };
         let mut features = vec!["derive"];
-        for (needle, feature) in [
-            ("bytes::", "bytes"),
-            ("chrono::", "chrono"),
-            ("(serde_json::Value),", "serde_json"),
-            ("time::OffsetDateTime", "time"),
-            ("url::Url", "url"),
-            ("uuid::", "uuid"),
+        for (used, feature, rc29_feature) in [
+            (uses("bytes::"), "bytes", "bytes1"),
+            (uses("chrono::"), "chrono", "chrono04"),
+            (uses_jiff, "jiff", "jiff1"),
+            (uses("serde_json::Value"), "serde_json", "serde_json1"),
+            (uses("time::OffsetDateTime") || uses_time, "time", "time03"),
+            (uses("url::Url"), "url", "url2"),
+            (uses("uuid::"), "uuid", "uuid1"),
         ] {
-            if uses(needle) {
-                features.push(feature);
+            if used {
+                features.push(if uses_jiff { rc29_feature } else { feature });
             }
         }
-        if uses_time {
-            features.push("time");
-        }
         dependencies.push(
-            DepRequirement::new("specta", "2.0.0-rc.25")
+            DepRequirement::new("specta", version)
                 .with_features(&features)
                 .optional(),
         );
@@ -546,6 +586,9 @@ pub enum DateStrategy {
     /// `time::OffsetDateTime` / `Date`. JSON Schema `format: time` remains a
     /// String because `time::Time` cannot represent its required offset.
     Time,
+    /// `jiff::Timestamp` / `jiff::civil::Date`. JSON Schema `format: time`
+    /// remains a String because `jiff::civil::Time` has no offset either.
+    Jiff,
 }
 
 /// Strategy for `format: duration` (ISO 8601 durations).
@@ -989,6 +1032,12 @@ impl TypeMapper {
                     TypeFeature::Time,
                 )
             }
+            DateStrategy::Jiff => {
+                self.record(TypeFeature::Jiff);
+                // jiff's own serde impl reads any RFC 3339 offset and
+                // writes the same instant in UTC (`Z`).
+                MappedType::with_feature("jiff::Timestamp", TypeFeature::Jiff)
+            }
         }
     }
 
@@ -1009,14 +1058,18 @@ impl TypeMapper {
                 // `time::serde::format_description!` (GH #25).
                 MappedType::with_codec("time::Date", "time_date_format", TypeFeature::TimeDate)
             }
+            DateStrategy::Jiff => {
+                self.record(TypeFeature::Jiff);
+                MappedType::with_feature("jiff::civil::Date", TypeFeature::Jiff)
+            }
         }
     }
 
     fn map_time(&self, _strat: DateStrategy) -> MappedType {
         // JSON Schema's `time` format is RFC 3339 `full-time`, not a local
         // wall-clock time: `03:04:05Z` and `03:04:05.123-07:00` are canonical
-        // values. Neither chrono::NaiveTime nor time::Time has a UTC-offset
-        // component, so mapping to either type rejects or loses valid wire
+        // values. None of chrono::NaiveTime, time::Time or jiff::civil::Time has a
+        // UTC-offset component, so mapping to any of them rejects or loses valid wire
         // data. Preserve the exact string for every strategy; `date` and
         // `date-time` continue to honor their configured typed mappings.
         MappedType::plain("String")
@@ -1215,6 +1268,31 @@ mod tests {
         );
         assert_eq!(m.string_format(Some("byte")).rust_type, "Vec<u8>");
         assert_eq!(m.string_format(Some("binary")).rust_type, "bytes::Bytes");
+    }
+
+    #[test]
+    fn cargo_add_commands_cover_every_requirement_shape() {
+        let deps = [
+            DepRequirement::new("serde_json", "1"),
+            DepRequirement::new("getrandom", "0.4")
+                .with_features(&["wasm_js"])
+                .for_target(WASM_TARGET_CFG),
+            DepRequirement::new("reqwest", "0.13")
+                .without_default_features()
+                .with_features(&["stream", "json"]),
+            DepRequirement::new("specta", "2.0.0-rc.25")
+                .with_features(&["derive"])
+                .optional(),
+        ];
+        assert_eq!(
+            cargo_add_commands(&deps),
+            [
+                "cargo add serde_json@1".to_string(),
+                "cargo add reqwest@0.13 --no-default-features --features json,stream".to_string(),
+                "cargo add specta@2.0.0-rc.25 --features derive --optional".to_string(),
+                format!("cargo add getrandom@0.4 --features wasm_js --target '{WASM_TARGET_CFG}'"),
+            ]
+        );
     }
 
     #[test]

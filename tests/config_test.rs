@@ -494,6 +494,7 @@ fn generator_section_retains_standalone_serde_compatibility() {
         builders: BuildersSection::default(),
         non_exhaustive_models: false,
         non_exhaustive_enums: true,
+        union_from_impls: true,
         extensible_enums: true,
         extensible_unions: true,
         derives: Default::default(),
@@ -507,6 +508,7 @@ fn generator_section_retains_standalone_serde_compatibility() {
     assert_eq!(reparsed.schema_extensions, section.schema_extensions);
     assert_eq!(reparsed.builders, section.builders);
     assert!(reparsed.non_exhaustive_enums);
+    assert!(reparsed.union_from_impls);
     assert!(reparsed.extensible_enums);
     assert!(reparsed.extensible_unions);
 }

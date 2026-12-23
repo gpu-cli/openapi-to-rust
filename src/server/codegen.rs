@@ -325,6 +325,8 @@ pub struct ServerCodegen<'a> {
     analysis: &'a SchemaAnalysis,
     server: &'a ServerSection,
     source_provenance: Option<String>,
+    /// Model names that a server module also defines or imports.
+    shadowed_models: std::collections::BTreeSet<String>,
 }
 
 impl<'a> ServerCodegen<'a> {
@@ -439,6 +441,7 @@ impl<'a> ServerCodegen<'a> {
             analysis,
             server,
             source_provenance: None,
+            shadowed_models: shadowed_models(analysis),
         }
     }
 
@@ -474,7 +477,35 @@ impl<'a> ServerCodegen<'a> {
                 return quote! { super::super::types::#ident };
             }
         }
-        parse_type(ty)
+        self.qualify_shadowed_models(parse_type(ty))
+    }
+
+    /// Refer to a model by path when a server module defines or imports its name.
+    /// Models arrive through a glob import, which a local item silently shadows.
+    fn qualify_shadowed_models(&self, tokens: TokenStream) -> TokenStream {
+        use proc_macro2::{Group, TokenTree};
+
+        let mut qualified = TokenStream::new();
+        let mut in_path = false;
+        for token in tokens {
+            match token {
+                TokenTree::Ident(ident)
+                    if !in_path && self.shadowed_models.contains(&ident.to_string()) =>
+                {
+                    qualified.extend(quote! { super::super::types::#ident });
+                }
+                TokenTree::Group(group) => {
+                    let inner = self.qualify_shadowed_models(group.stream());
+                    in_path = false;
+                    qualified.extend([TokenTree::Group(Group::new(group.delimiter(), inner))]);
+                }
+                token => {
+                    in_path = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ':');
+                    qualified.extend([token]);
+                }
+            }
+        }
+        qualified
     }
 
     /// Resolve selectors and emit `server/{mod,api,errors}.rs`.
@@ -649,7 +680,12 @@ impl<'a> ServerCodegen<'a> {
     }
 
     fn query_parameter_type(&self, parameter: &ParameterInfo) -> TokenStream {
-        CodeGenerator::new(self.config.clone()).get_param_owned_rust_type(parameter)
+        let ty = CodeGenerator::new(self.config.clone()).get_param_owned_rust_type(parameter);
+        if parameter.enum_values.is_some() {
+            // An inline enum lives in api.rs, not among the models.
+            return ty;
+        }
+        self.qualify_shadowed_models(ty)
     }
 
     fn parameter_schema_is_scalar(&self, schema: &serde_json::Value) -> bool {
@@ -1248,6 +1284,24 @@ impl<'a> ServerCodegen<'a> {
             .flatten()
             .filter_map(|op| self.emit_query_struct(op))
             .collect();
+        // `api` and `types` are both glob-imported, so a name they share is
+        // ambiguous here unless the server's own item is imported explicitly.
+        let mut api_names: std::collections::BTreeSet<String> = groups
+            .keys()
+            .map(|tag| trait_ident_for_tag(tag).to_string())
+            .collect();
+        api_names.extend(
+            groups
+                .values()
+                .flatten()
+                .flat_map(|op| &op.parameters)
+                .filter(|parameter| parameter.enum_values.is_some())
+                .map(|parameter| parameter.rust_type.clone()),
+        );
+        let api_imports = api_names
+            .intersection(&self.shadowed_models)
+            .map(|name| format_ident!("{}", name))
+            .map(|name| quote! { use super::api::#name; });
         let has_query_parameters = groups.values().flatten().any(|operation| {
             operation
                 .parameters
@@ -1362,6 +1416,7 @@ impl<'a> ServerCodegen<'a> {
             #provenance_attribute
 
             use super::api::*;
+            #(#api_imports)*
             use super::errors::*;
             // Pull schemas directly from the types module (always a
             // sibling of mod.rs). Doesn't rely on the parent module
@@ -2015,6 +2070,63 @@ impl<'a> ServerCodegen<'a> {
                     ));
                 };
                 let plans = self.multipart_field_plans(validation_schema)?;
+                // The problem helpers exist only with request validation enabled.
+                let problem_rejections = validation_bundle.is_some();
+                let malformed = |message: &str| {
+                    if problem_rejections {
+                        quote! { super::validation::malformed_request() }
+                    } else {
+                        quote! { (::axum::http::StatusCode::BAD_REQUEST, #message) }
+                    }
+                };
+                // Axum reports a part that ran past the body limit as 413.
+                let read_failed = |message: &str| {
+                    if problem_rejections {
+                        quote! {
+                            Err(error) => return ::axum::response::IntoResponse::into_response(
+                                if error.status() == ::axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                                    super::validation::request_body_too_large()
+                                } else {
+                                    super::validation::malformed_request()
+                                }
+                            ),
+                        }
+                    } else {
+                        quote! {
+                            Err(_) => return ::axum::response::IntoResponse::into_response(
+                                (::axum::http::StatusCode::BAD_REQUEST, #message)
+                            ),
+                        }
+                    }
+                };
+                let not_multipart = if problem_rejections {
+                    quote! { super::validation::unsupported_media_type() }
+                } else {
+                    quote! { (::axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid multipart request") }
+                };
+                let read_invalid_multipart_field = read_failed("invalid multipart field");
+                let read_invalid_multipart_text_field = read_failed("invalid multipart text field");
+                let read_invalid_multipart_integer_field =
+                    read_failed("invalid multipart integer field");
+                let read_invalid_multipart_unsigned_integer_field =
+                    read_failed("invalid multipart unsigned integer field");
+                let read_invalid_multipart_number_field =
+                    read_failed("invalid multipart number field");
+                let read_invalid_multipart_boolean_field =
+                    read_failed("invalid multipart boolean field");
+                let read_malformed_multipart_request = read_failed("malformed multipart request");
+                let rejected_invalid_multipart_text_field =
+                    malformed("invalid multipart text field");
+                let rejected_invalid_multipart_integer_field =
+                    malformed("invalid multipart integer field");
+                let rejected_invalid_multipart_unsigned_integer_field =
+                    malformed("invalid multipart unsigned integer field");
+                let rejected_invalid_multipart_number_field =
+                    malformed("invalid multipart number field");
+                let rejected_invalid_multipart_boolean_field =
+                    malformed("invalid multipart boolean field");
+                let rejected_multipart_field_has_no_name = malformed("multipart field has no name");
+                let rejected_duplicate_multipart_field = malformed("duplicate multipart field");
                 // The model's file type, under the name the analysis gave it.
                 let multipart_file = format_ident!(
                     "{}",
@@ -2085,7 +2197,7 @@ impl<'a> ServerCodegen<'a> {
                                     match ::std::string::String::from_utf8(bytes.to_vec()) {
                                         Ok(text) => text,
                                         Err(_) => return ::axum::response::IntoResponse::into_response(
-                                            (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart text field")
+                                            #rejected_invalid_multipart_text_field
                                         ),
                                     }
                                 },
@@ -2095,9 +2207,7 @@ impl<'a> ServerCodegen<'a> {
                                 let content_type = field.content_type().map(::std::string::ToString::to_string);
                                 let bytes = match field.bytes().await {
                                     Ok(bytes) => bytes,
-                                    Err(_) => return ::axum::response::IntoResponse::into_response(
-                                        (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart field")
-                                    ),
+                                    #read_invalid_multipart_field
                                 };
                                 #binary_slot = Some(super::super::types::#multipart_file {
                                     content: #content,
@@ -2111,64 +2221,54 @@ impl<'a> ServerCodegen<'a> {
                         MultipartFieldKind::String => quote! {
                             match field.text().await {
                                 Ok(text) => ::serde_json::Value::String(text),
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart text field")
-                                ),
+                                #read_invalid_multipart_text_field
                             }
                         },
                         MultipartFieldKind::Integer => quote! {
                             let text = match field.text().await {
                                 Ok(text) => text,
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart integer field")
-                                ),
+                                #read_invalid_multipart_integer_field
                             };
                             match text.parse::<i64>() {
                                 Ok(value) => ::serde_json::Value::Number(value.into()),
                                 Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart integer field")
+                                    #rejected_invalid_multipart_integer_field
                                 ),
                             }
                         },
                         MultipartFieldKind::UnsignedInteger => quote! {
                             let text = match field.text().await {
                                 Ok(text) => text,
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart unsigned integer field")
-                                ),
+                                #read_invalid_multipart_unsigned_integer_field
                             };
                             match text.parse::<u64>() {
                                 Ok(value) => ::serde_json::Value::Number(value.into()),
                                 Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart unsigned integer field")
+                                    #rejected_invalid_multipart_unsigned_integer_field
                                 ),
                             }
                         },
                         MultipartFieldKind::Number => quote! {
                             let text = match field.text().await {
                                 Ok(text) => text,
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart number field")
-                                ),
+                                #read_invalid_multipart_number_field
                             };
                             match text.parse::<f64>().ok().and_then(::serde_json::Number::from_f64) {
                                 Some(value) => ::serde_json::Value::Number(value),
                                 None => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart number field")
+                                    #rejected_invalid_multipart_number_field
                                 ),
                             }
                         },
                         MultipartFieldKind::Boolean => quote! {
                             let text = match field.text().await {
                                 Ok(text) => text,
-                                Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart boolean field")
-                                ),
+                                #read_invalid_multipart_boolean_field
                             };
                             match text.parse::<bool>() {
                                 Ok(value) => ::serde_json::Value::Bool(value),
                                 Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::BAD_REQUEST, "invalid multipart boolean field")
+                                    #rejected_invalid_multipart_boolean_field
                                 ),
                             }
                         },
@@ -2189,7 +2289,7 @@ impl<'a> ServerCodegen<'a> {
                             let mut multipart = match <::axum::extract::Multipart as ::axum::extract::FromRequest<T>>::from_request(__request, &api).await {
                                 Ok(multipart) => multipart,
                                 Err(_) => return ::axum::response::IntoResponse::into_response(
-                                    (::axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE, "invalid multipart request")
+                                    #not_multipart
                                 ),
                             };
                             let mut object = ::serde_json::Map::new();
@@ -2199,19 +2299,17 @@ impl<'a> ServerCodegen<'a> {
                                 let field = match multipart.next_field().await {
                                     Ok(Some(field)) => field,
                                     Ok(None) => break,
-                                    Err(_) => return ::axum::response::IntoResponse::into_response(
-                                        (::axum::http::StatusCode::BAD_REQUEST, "malformed multipart request")
-                                    ),
+                                    #read_malformed_multipart_request
                                 };
                                 let name = match field.name() {
                                     Some(name) => name.to_string(),
                                     None => return ::axum::response::IntoResponse::into_response(
-                                        (::axum::http::StatusCode::BAD_REQUEST, "multipart field has no name")
+                                        #rejected_multipart_field_has_no_name
                                     ),
                                 };
                                 if object.contains_key(&name) {
                                     return ::axum::response::IntoResponse::into_response(
-                                        (::axum::http::StatusCode::BAD_REQUEST, "duplicate multipart field")
+                                        #rejected_duplicate_multipart_field
                                     );
                                 }
                                 let value = match name.as_str() {
@@ -2541,7 +2639,7 @@ impl<'a> ServerCodegen<'a> {
         let summary_doc = op
             .summary
             .as_deref()
-            .map(|s| format!(" {s}"))
+            .map(|s| format!(" {}", crate::doc_text::doc_safe(s)))
             .unwrap_or_default();
         let route_doc = format!(" `{} {}`", op.method, op.path);
 
@@ -3480,28 +3578,31 @@ impl<'a> ServerCodegen<'a> {
             });
 
             if let Some(body) = buffered_body.filter(|_| !raw_success) {
-                let (body_ty, response_body, media_type, wildcard) = match body {
+                // `Json` answers a failed serialization with a 500; the declared
+                // status must not overwrite it.
+                let (body_ty, prepare_body, media_type, wildcard) = match body {
                     OperationResponseBody::Json {
                         schema_name,
                         media_type,
                     } => (
                         self.model_type(&schema_name),
-                        quote! { Json(body) },
+                        quote! {
+                            let body = Json(body).into_response();
+                            if !body.status().is_success() {
+                                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                            }
+                            let body = body.into_body();
+                        },
                         media_type,
                         false,
                     ),
                     OperationResponseBody::Text { media_type } => {
-                        (quote! { String }, quote! { body }, media_type, false)
+                        (quote! { String }, quote! {}, media_type, false)
                     }
                     OperationResponseBody::Binary {
                         media_type,
                         wildcard,
-                    } => (
-                        quote! { bytes::Bytes },
-                        quote! { body },
-                        media_type,
-                        wildcard,
-                    ),
+                    } => (quote! { bytes::Bytes }, quote! {}, media_type, wildcard),
                 };
                 if wildcard {
                     if runtime_status {
@@ -3513,7 +3614,8 @@ impl<'a> ServerCodegen<'a> {
                                 if !(#status_guard) {
                                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                                 }
-                                let mut response = (status, #response_body).into_response();
+                                #prepare_body
+                                let mut response = (status, body).into_response();
                                 response.headers_mut().insert(
                                     ::axum::http::header::CONTENT_TYPE,
                                     content_type,
@@ -3528,7 +3630,8 @@ impl<'a> ServerCodegen<'a> {
                         });
                         arms.push(quote! {
                             Self::#variant(content_type, body #headers_binding) => {
-                                let mut response = (#status_expr, #response_body).into_response();
+                                #prepare_body
+                                let mut response = (#status_expr, body).into_response();
                                 response.headers_mut().insert(
                                     ::axum::http::header::CONTENT_TYPE,
                                     content_type,
@@ -3545,7 +3648,8 @@ impl<'a> ServerCodegen<'a> {
                             if !(#status_guard) {
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                             }
-                            let mut response = (status, #response_body).into_response();
+                            #prepare_body
+                            let mut response = (status, body).into_response();
                             let Ok(content_type) = ::axum::http::HeaderValue::from_bytes(#media_type.as_bytes()) else {
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                             };
@@ -3561,7 +3665,8 @@ impl<'a> ServerCodegen<'a> {
                     variants.push(quote! { #variant(#body_ty #headers_field) });
                     arms.push(quote! {
                         Self::#variant(body #headers_binding) => {
-                            let mut response = (#status_expr, #response_body).into_response();
+                            #prepare_body
+                            let mut response = (#status_expr, body).into_response();
                             let Ok(content_type) = ::axum::http::HeaderValue::from_bytes(#media_type.as_bytes()) else {
                                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                             };
@@ -3731,7 +3836,7 @@ fn response_headers_plan(
             .map(str::trim)
             .filter(|description| !description.is_empty())
             .map(|description| {
-                description
+                crate::doc_text::doc_safe(description)
                     .lines()
                     .map(|line| format!(" {line}"))
                     .chain([String::new()])
@@ -4190,6 +4295,40 @@ fn status_token(status: &str) -> TokenStream {
         }
     }
 }
+
+/// Model names that also name a server module's own trait, query struct,
+/// parameter enum or fixed type.
+fn shadowed_models(analysis: &SchemaAnalysis) -> std::collections::BTreeSet<String> {
+    let mut server_names: std::collections::BTreeSet<String> =
+        SERVER_MODULE_TYPES.map(str::to_string).into();
+    for op in analysis.operations.values() {
+        server_names.insert(trait_ident_for_tag(&primary_tag(op)).to_string());
+        server_names.insert(format!("{}Query", op.operation_id.to_pascal_case()));
+        server_names.extend(
+            op.parameters
+                .iter()
+                .filter(|parameter| parameter.enum_values.is_some())
+                .map(|parameter| parameter.rust_type.clone()),
+        );
+    }
+    analysis
+        .schemas
+        .keys()
+        .map(|name| rust_type_name(name))
+        .filter(|name| server_names.contains(name))
+        .collect()
+}
+
+/// Type names every generated server defines or imports explicitly.
+const SERVER_MODULE_TYPES: [&str; 7] = [
+    "InvalidParameter",
+    "IntoResponse",
+    "Json",
+    "ProblemDetails",
+    "RequestValidationRejection",
+    "ServerEventStream",
+    "StatusCode",
+];
 
 fn parse_type(ty: &str) -> TokenStream {
     syn::parse_str::<syn::Type>(ty)

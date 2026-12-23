@@ -1018,6 +1018,38 @@ pub(crate) fn emit_validation_module(
                 })
         }
 
+        /// A nullable schema validates as a union of the schema and `null`. When
+        /// a value fails one, report what it broke in the schema rather than the
+        /// union, which would only say that no branch matched.
+        fn reported_errors<'a>(
+            error: &'a ::jsonschema::ValidationError<'a>,
+        ) -> ::std::vec::Vec<&'a ::jsonschema::ValidationError<'a>> {
+            use ::jsonschema::error::{TypeKind, ValidationErrorKind};
+
+            let (ValidationErrorKind::AnyOf { context }
+            | ValidationErrorKind::OneOfNotValid { context }) = error.kind()
+            else {
+                return vec![error];
+            };
+            let is_null_branch = |branch: &[::jsonschema::ValidationError<'static>]| {
+                matches!(branch, [only] if only.instance_path() == error.instance_path()
+                    && matches!(
+                        only.kind(),
+                        ValidationErrorKind::Type {
+                            kind: TypeKind::Single(::jsonschema::JsonType::Null),
+                        }
+                    ))
+            };
+            match context.as_slice() {
+                [schema, null] | [null, schema]
+                    if is_null_branch(null) && !schema.is_empty() && !is_null_branch(schema) =>
+                {
+                    schema.iter().flat_map(|error| reported_errors(error)).collect()
+                }
+                _ => vec![error],
+            }
+        }
+
         pub(crate) fn validate(
             target: &str,
             location: &str,
@@ -1030,7 +1062,8 @@ pub(crate) fn emit_validation_module(
                 return Err(generated_contract_error());
             };
             let mut errors: ::std::vec::Vec<InvalidParameter> = ::std::vec::Vec::new();
-            for error in validator.iter_errors(instance) {
+            'violations: for error in validator.iter_errors(instance) {
+                for error in reported_errors(&error) {
                 let keyword = error.kind().keyword();
                 let (code, message) = public_violation(keyword);
                 let mut pointer = format!("{location}{}", error.instance_path());
@@ -1048,8 +1081,9 @@ pub(crate) fn emit_validation_module(
                 if !errors.contains(&violation) {
                     errors.push(violation);
                     if errors.len() == MAX_VALIDATION_ERRORS {
-                        break;
+                        break 'violations;
                     }
+                }
                 }
             }
             errors.sort_by(|left, right| {

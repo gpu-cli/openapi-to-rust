@@ -26,7 +26,7 @@
 //!
 //! [http_client]
 //! base_url = "https://api.example.com"
-//! timeout_seconds = 30
+//! timeout_seconds = 30  # per attempt; streaming methods are exempt
 //! max_response_body_bytes = 8388608
 //!
 //! [http_client.retry]
@@ -235,6 +235,9 @@ pub struct GeneratorSection {
     /// Mark generated string and union model enums as non-exhaustive.
     #[serde(default)]
     pub non_exhaustive_enums: bool,
+    /// Generate `From` implementations for unambiguous union variants.
+    #[serde(default)]
+    pub union_from_impls: bool,
     /// Preserve unknown strings in closed enums with multiple values.
     #[serde(default)]
     pub extensible_enums: bool,
@@ -532,6 +535,8 @@ struct GeneratorSectionWire {
     #[serde(default)]
     non_exhaustive_enums: bool,
     #[serde(default)]
+    union_from_impls: bool,
+    #[serde(default)]
     extensible_enums: bool,
     #[serde(default)]
     extensible_unions: bool,
@@ -572,6 +577,7 @@ impl TryFrom<ConfigFileWire> for ConfigFile {
                 builders: wire.generator.builders,
                 non_exhaustive_models: wire.generator.non_exhaustive_models,
                 non_exhaustive_enums: wire.generator.non_exhaustive_enums,
+                union_from_impls: wire.generator.union_from_impls,
                 extensible_enums: wire.generator.extensible_enums,
                 extensible_unions: wire.generator.extensible_unions,
                 derives: wire.generator.derives,
@@ -634,6 +640,7 @@ struct GeneratorSectionRef<'a> {
     builders: &'a BuildersSection,
     non_exhaustive_models: bool,
     non_exhaustive_enums: bool,
+    union_from_impls: bool,
     extensible_enums: bool,
     extensible_unions: bool,
     derives: &'a crate::derives::DerivesConfig,
@@ -657,6 +664,7 @@ impl Serialize for ConfigFile {
                 builders: &self.generator.builders,
                 non_exhaustive_models: self.generator.non_exhaustive_models,
                 non_exhaustive_enums: self.generator.non_exhaustive_enums,
+                union_from_impls: self.generator.union_from_impls,
                 extensible_enums: self.generator.extensible_enums,
                 extensible_unions: self.generator.extensible_unions,
                 derives: &self.generator.derives,
@@ -1095,6 +1103,7 @@ impl ConfigFile {
             builders: self.generator.builders,
             non_exhaustive_models: self.generator.non_exhaustive_models,
             non_exhaustive_enums: self.generator.non_exhaustive_enums,
+            union_from_impls: self.generator.union_from_impls,
             derives: self.generator.derives,
             server: self.server,
             client: self.client,

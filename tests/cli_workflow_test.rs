@@ -163,6 +163,67 @@ fn direct_generation_supports_client_types_only_dry_run_check_quiet_and_json() {
 }
 
 #[test]
+fn generate_prints_cargo_add_commands_without_touching_the_manifest() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("api.yaml"), SPEC).unwrap();
+    let manifest = "[package]\nname = \"consumer\"\n";
+    std::fs::write(temp.path().join("Cargo.toml"), manifest).unwrap();
+
+    let output = run(temp.path(), &["generate", "api.yaml", "--types-only"]);
+    assert_success(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("  cargo add serde@1 --features derive\n"),
+        "{stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(temp.path().join("Cargo.toml")).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn validate_supports_quiet_and_json() {
+    let temp = TempDir::new().unwrap();
+    std::fs::write(temp.path().join("api.yaml"), SPEC).unwrap();
+    assert_success(&run(temp.path(), &["init", "api.yaml", "--quiet"]));
+
+    let human = run(temp.path(), &["validate"]);
+    assert_success(&human);
+    assert!(String::from_utf8_lossy(&human.stdout).contains("Configuration is valid"));
+
+    let quiet = run(temp.path(), &["validate", "--quiet"]);
+    assert_success(&quiet);
+    assert!(quiet.stdout.is_empty() && quiet.stderr.is_empty());
+
+    let valid = run(temp.path(), &["validate", "--json"]);
+    assert_success(&valid);
+    assert!(valid.stderr.is_empty());
+    let summary: serde_json::Value = serde_json::from_slice(&valid.stdout).unwrap();
+    assert_eq!(summary["status"], "valid");
+
+    assert!(
+        !run(temp.path(), &["validate", "--quiet", "--json"])
+            .status
+            .success()
+    );
+
+    std::fs::write(temp.path().join("bad.toml"), "[generator]\nnope = 1\n").unwrap();
+    let invalid = run(temp.path(), &["validate", "--config", "bad.toml", "--json"]);
+    assert!(!invalid.status.success());
+    assert!(invalid.stderr.is_empty());
+    let error: serde_json::Value = serde_json::from_slice(&invalid.stdout).unwrap();
+    assert_eq!(error["status"], "error");
+
+    let invalid = run(
+        temp.path(),
+        &["validate", "--config", "bad.toml", "--quiet"],
+    );
+    assert!(!invalid.status.success());
+    assert!(!invalid.stderr.is_empty());
+}
+
+#[test]
 fn init_creates_a_safe_config_consumed_by_bare_generate() {
     let temp = TempDir::new().unwrap();
     std::fs::write(temp.path().join("pet-store.yaml"), SPEC).unwrap();

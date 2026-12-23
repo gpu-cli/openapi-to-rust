@@ -125,6 +125,6 @@ joining the public response to internal telemetry.
 
 The generated server validates JSON bodies and supported scalar path, query,
 header, and cookie parameters. Form-urlencoded bodies are supported for closed,
-flat objects with scalar fields. Unsupported aggregate serialization shapes and
-selected multipart, text, or octet-stream bodies produce generation errors rather
-than silently weakening the contract.
+flat objects with scalar fields. Multipart, text, and octet-stream bodies are
+decoded and size-limited. Unsupported aggregate serialization shapes produce
+generation errors rather than silently weakening the contract.

@@ -290,6 +290,7 @@ pub fn run_generation_test(
         bindings_metadata: None,
         non_exhaustive_models: false,
         non_exhaustive_enums: false,
+        union_from_impls: false,
         derives: Default::default(),
         http_client_config: None,
         retry_config: None,
