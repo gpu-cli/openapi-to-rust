@@ -109,6 +109,9 @@ pub fn reachable_schemas_with_roots(
                 | QuerySerialization::FormArray {
                     item_type: crate::analysis::ArrayItemType::SchemaRef(name),
                 }
+                | QuerySerialization::DeepObjectArray {
+                    item_type: crate::analysis::ArrayItemType::SchemaRef(name),
+                }
                 | QuerySerialization::SimpleHeaderArray {
                     item_type: crate::analysis::ArrayItemType::SchemaRef(name),
                 },
@@ -617,13 +620,13 @@ impl<'a> ServerCodegen<'a> {
         });
 
         let validation_bundle = if self.server.validation.enabled {
-            Some(
-                super::validation::prepare_validation_bundle(
-                    &self.analysis.validation_context,
-                    &ops,
-                )
-                .map_err(|error| ServerCodegenError::Validation(error.to_string()))?,
+            let mut bundle = super::validation::prepare_validation_bundle(
+                &self.analysis.validation_context,
+                &ops,
             )
+            .map_err(|error| ServerCodegenError::Validation(error.to_string()))?;
+            bundle.uses_bracketed_decoder = self.uses_bracketed_decoder(&ops)?;
+            Some(bundle)
         } else {
             eprintln!(
                 "⚠️  server.validation.enabled=false: generated handlers will not enforce the OpenAPI request contract"
@@ -677,6 +680,20 @@ impl<'a> ServerCodegen<'a> {
             });
         }
         Ok(files)
+    }
+
+    fn uses_bracketed_decoder(
+        &self,
+        operations: &[&OperationInfo],
+    ) -> Result<bool, ServerCodegenError> {
+        for operation in operations {
+            if self.form_decoding(operation)? == FormDecoding::Bracketed
+                || has_deep_object_value(operation)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn query_parameter_type(&self, parameter: &ParameterInfo) -> TokenStream {
@@ -743,6 +760,128 @@ impl<'a> ServerCodegen<'a> {
             && schema.get("allOf").is_none()
     }
 
+    /// How a form body is decoded, or why it cannot be.
+    fn form_decoding(&self, operation: &OperationInfo) -> Result<FormDecoding, ServerCodegenError> {
+        let Some(RequestBodyContent::FormUrlEncoded {
+            schema_name,
+            validation_schema,
+            deep_object_fields,
+            ..
+        }) = &operation.request_body
+        else {
+            return Ok(FormDecoding::Flat);
+        };
+        let error = |reason: String| ServerCodegenError::UnsupportedRequestBody {
+            operation_id: operation.operation_id.clone(),
+            media_type: "application/x-www-form-urlencoded".to_string(),
+            reason,
+        };
+        let Some(SchemaType::Object {
+            properties,
+            additional_properties,
+            ..
+        }) = self
+            .resolve_query_schema(schema_name)
+            .map(|schema| &schema.schema_type)
+        else {
+            return Err(error("only object schemas are supported".to_string()));
+        };
+        if additional_properties.is_open() {
+            return Err(error(
+                "fields outside the schema (additionalProperties) are not supported".to_string(),
+            ));
+        }
+        if properties
+            .values()
+            .all(|property| self.analysis.is_scalar(&property.schema_type))
+        {
+            return Ok(FormDecoding::Flat);
+        }
+        if let Some(name) = properties.keys().find(|name| name.contains(['[', ']'])) {
+            return Err(error(format!(
+                "field `{name}` has brackets in its name, which cannot be told apart from nested keys"
+            )));
+        }
+        let raw_properties = self.raw_schema_properties(validation_schema);
+        for name in properties.keys() {
+            let schema = raw_properties
+                .and_then(|properties| properties.get(name))
+                .ok_or_else(|| {
+                    error(format!(
+                        "field `{name}` is not declared directly in the body schema's `properties`"
+                    ))
+                })?;
+            if !deep_object_fields.contains(name)
+                && !self.raw_schema_is_scalar(schema, &mut std::collections::BTreeSet::new())
+            {
+                return Err(error(format!(
+                    "field `{name}` can hold an array or object, which needs `style: deepObject` in the media type's `encoding`"
+                )));
+            }
+        }
+        Ok(FormDecoding::Bracketed)
+    }
+
+    /// Follow a component `$ref` to the schema as the document wrote it.
+    fn raw_component<'s>(
+        &'s self,
+        schema: &'s serde_json::Value,
+    ) -> Option<(&'s str, &'s serde_json::Value)> {
+        let name = schema
+            .get("$ref")?
+            .as_str()?
+            .strip_prefix("#/components/schemas/")?;
+        let component = self
+            .analysis
+            .validation_context
+            .component_schemas
+            .get(name)?;
+        Some((name, component))
+    }
+
+    fn raw_schema_properties<'s>(
+        &'s self,
+        mut schema: &'s serde_json::Value,
+    ) -> Option<&'s serde_json::Map<String, serde_json::Value>> {
+        let mut visited = std::collections::BTreeSet::new();
+        while let Some((name, component)) = self.raw_component(schema) {
+            if !visited.insert(name) {
+                return None;
+            }
+            schema = component;
+        }
+        schema.get("properties")?.as_object()
+    }
+
+    /// True when no value the schema allows needs more than one form pair.
+    /// Unlike `parameter_schema_is_scalar`, this accepts unions of scalars.
+    fn raw_schema_is_scalar<'s>(
+        &'s self,
+        schema: &'s serde_json::Value,
+        visited: &mut std::collections::BTreeSet<&'s str>,
+    ) -> bool {
+        if schema.get("$ref").is_some() {
+            return self.raw_component(schema).is_some_and(|(name, component)| {
+                visited.insert(name) && self.raw_schema_is_scalar(component, visited)
+            });
+        }
+        let is_container = match schema.get("type") {
+            Some(serde_json::Value::Array(types)) => types
+                .iter()
+                .any(|kind| matches!(kind.as_str(), Some("array" | "object"))),
+            Some(kind) => matches!(kind.as_str(), Some("array" | "object")),
+            None => ["properties", "additionalProperties", "items"]
+                .iter()
+                .any(|keyword| schema.get(keyword).is_some()),
+        };
+        !is_container
+            && ["anyOf", "oneOf", "allOf"]
+                .iter()
+                .filter_map(|keyword| schema.get(keyword)?.as_array())
+                .flatten()
+                .all(|branch| self.raw_schema_is_scalar(branch, &mut visited.clone()))
+    }
+
     fn form_field_names(
         &self,
         operation: &OperationInfo,
@@ -758,34 +897,10 @@ impl<'a> ServerCodegen<'a> {
                 reason: format!("schema `{schema_name}` cannot be resolved"),
             }
         })?;
-        let SchemaType::Object {
-            properties,
-            additional_properties,
-            ..
-        } = &schema.schema_type
-        else {
-            return Err(ServerCodegenError::UnsupportedRequestBody {
-                operation_id: operation.operation_id.clone(),
-                media_type: "application/x-www-form-urlencoded".to_string(),
-                reason: "only flat object schemas are supported".to_string(),
-            });
-        };
-        if additional_properties.is_open()
-            || properties.values().any(|property| {
-                !self.query_property_is_scalar(
-                    &property.schema_type,
-                    &mut std::collections::HashSet::new(),
-                )
-            })
-        {
-            return Err(ServerCodegenError::UnsupportedRequestBody {
-                operation_id: operation.operation_id.clone(),
-                media_type: "application/x-www-form-urlencoded".to_string(),
-                reason: "only flat scalar fields with additionalProperties forbidden are supported"
-                    .to_string(),
-            });
-        }
-        Ok(properties.keys().cloned().collect())
+        Ok(match &schema.schema_type {
+            SchemaType::Object { properties, .. } => properties.keys().cloned().collect(),
+            _ => Vec::new(),
+        })
     }
 
     fn validate_supported_server_inputs(
@@ -823,7 +938,7 @@ impl<'a> ServerCodegen<'a> {
             }
             match &operation.request_body {
                 Some(RequestBodyContent::FormUrlEncoded { .. }) => {
-                    self.form_field_names(operation)?;
+                    self.form_decoding(operation)?;
                 }
                 Some(RequestBodyContent::Multipart {
                     validation_schema, ..
@@ -1205,7 +1320,31 @@ impl<'a> ServerCodegen<'a> {
                             vec![parameter.name.clone()]
                         }
                     }
-                    Some(QuerySerialization::FormExplodedNestedObject { .. }) => {
+                    Some(QuerySerialization::DeepObjectValue)
+                        if parameter.name.contains(['[', ']']) =>
+                    {
+                        return Err(ServerCodegenError::UnsupportedQueryParameter {
+                            operation_id: operation.operation_id.clone(),
+                            parameter: parameter.name.clone(),
+                            reason: "nested style=deepObject values cannot have brackets in the parameter name"
+                                .to_string(),
+                        });
+                    }
+                    Some(QuerySerialization::DeepObjectValue)
+                        if !self.server.validation.enabled =>
+                    {
+                        return Err(ServerCodegenError::UnsupportedQueryParameter {
+                            operation_id: operation.operation_id.clone(),
+                            parameter: parameter.name.clone(),
+                            reason: "nested style=deepObject values require server.validation.enabled=true"
+                                .to_string(),
+                        });
+                    }
+                    Some(
+                        QuerySerialization::FormExplodedNestedObject { .. }
+                        | QuerySerialization::DeepObjectArray { .. }
+                        | QuerySerialization::DeepObjectValue,
+                    ) => {
                         vec![parameter.name.clone()]
                     }
                     Some(
@@ -1222,6 +1361,8 @@ impl<'a> ServerCodegen<'a> {
                             | QuerySerialization::FormExplodedNestedObject { .. }
                             | QuerySerialization::FormObject
                             | QuerySerialization::DeepObject
+                            | QuerySerialization::DeepObjectArray { .. }
+                            | QuerySerialization::DeepObjectValue
                             | QuerySerialization::FormExplodedArray { .. }
                             | QuerySerialization::FormArray { .. }
                     )
@@ -1239,6 +1380,29 @@ impl<'a> ServerCodegen<'a> {
                             second_parameter: parameter.name.clone(),
                         });
                     }
+                }
+            }
+            // A nested value owns every key under its name.
+            for parameter in operation.parameters.iter().filter(|parameter| {
+                matches!(
+                    parameter.query_serialization,
+                    Some(
+                        QuerySerialization::DeepObjectArray { .. }
+                            | QuerySerialization::DeepObjectValue
+                    )
+                )
+            }) {
+                let prefix = format!("{}[", parameter.name);
+                if let Some((key, other)) = claimed_keys
+                    .iter()
+                    .find(|(key, other)| key.starts_with(&prefix) && **other != parameter.name)
+                {
+                    return Err(ServerCodegenError::AmbiguousQueryParameter {
+                        operation_id: operation.operation_id.clone(),
+                        wire_key: key.clone(),
+                        first_parameter: parameter.name.clone(),
+                        second_parameter: other.clone(),
+                    });
                 }
             }
         }
@@ -1282,7 +1446,10 @@ impl<'a> ServerCodegen<'a> {
         let query_structs: Vec<TokenStream> = groups
             .values()
             .flatten()
-            .filter_map(|op| self.emit_query_struct(op))
+            .map(|op| self.emit_query_struct(op, validation_bundle))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
             .collect();
         // `api` and `types` are both glob-imported, so a name they share is
         // ambiguous here unless the server's own item is imported explicitly.
@@ -1308,8 +1475,55 @@ impl<'a> ServerCodegen<'a> {
                 .iter()
                 .any(|parameter| parameter.location == "query")
         });
+        let has_deep_object_array = groups.values().flatten().any(|operation| {
+            operation.parameters.iter().any(|parameter| {
+                matches!(
+                    parameter.query_serialization,
+                    Some(QuerySerialization::DeepObjectArray { .. })
+                )
+            })
+        });
+        let bracketed_array_helper = has_deep_object_array.then(|| {
+            quote! {
+                /// The items of `key[0]=a&key[1]=b` or `key[]=a&key[]=b`. A
+                /// lone `key[]=` is an empty array.
+                fn __query_bracketed_array<'a>(
+                    pairs: &'a [(String, String)],
+                    key: &str,
+                ) -> ::std::result::Result<::std::option::Option<Vec<&'a str>>, String> {
+                    let error = || format!("query array `{key}` is malformed");
+                    let mut appended = Vec::new();
+                    let mut indexed = ::std::collections::BTreeMap::new();
+                    for (candidate, value) in pairs {
+                        let Some(rest) = candidate.strip_prefix(key) else { continue };
+                        if rest.is_empty() {
+                            return Err(error());
+                        }
+                        let Some(rest) = rest.strip_prefix('[') else { continue };
+                        let index = rest.strip_suffix(']').ok_or_else(error)?;
+                        if index.is_empty() {
+                            appended.push(value.as_str());
+                            continue;
+                        }
+                        let index = index.parse::<usize>().map_err(|_| error())?;
+                        if indexed.insert(index, value.as_str()).is_some() {
+                            return Err(error());
+                        }
+                    }
+                    match (appended.as_slice(), indexed.is_empty()) {
+                        ([], true) => Ok(None),
+                        ([], false) => Ok(Some(indexed.into_values().collect())),
+                        ([""], true) => Ok(Some(Vec::new())),
+                        (_, true) => Ok(Some(appended)),
+                        (_, false) => Err(error()),
+                    }
+                }
+            }
+        });
         let query_helpers = has_query_parameters.then(|| {
             quote! {
+                #bracketed_array_helper
+
                 fn __query_pairs(raw: ::std::option::Option<&str>) -> ::std::vec::Vec<(String, String)> {
                     raw.map(|query| {
                         ::url::form_urlencoded::parse(query.as_bytes())
@@ -1722,6 +1936,21 @@ impl<'a> ServerCodegen<'a> {
                 let wire = p.name.as_str();
                 let location = parameter_location("query", wire);
                 let target = self.validation_target(validation_bundle, op, "query", Some(wire))?;
+                let is_deep_object_value =
+                    p.query_serialization == Some(QuerySerialization::DeepObjectValue);
+                if is_deep_object_value && let Some(target) = target.as_ref() {
+                    raw_query_validation_checks.push(quote! {
+                        if let Err(rejection) =
+                            super::validation::decode_bracketed_query::<::serde_json::Value>(
+                                &__raw_query_pairs, #wire, #target, #location,
+                            )
+                        {
+                            return ::axum::response::IntoResponse::into_response(rejection);
+                        }
+                    });
+                }
+                // The check above already validated these against the schema.
+                let target = target.filter(|_| !is_deep_object_value);
                 if p.query_serialization.is_none() && self.parameter_schema_is_string(p) {
                     if let Some(target) = target.as_ref() {
                         raw_query_validation_checks.push(quote! {
@@ -2414,19 +2643,29 @@ impl<'a> ServerCodegen<'a> {
                         ))
                     })?;
                 let allowed_fields = self.form_field_names(op)?;
-                let required_fields = self.form_required_field_names(op)?;
+                // The bracketed decoder leaves required fields to the schema.
+                let (decoder, required_fields) = match self.form_decoding(op)? {
+                    FormDecoding::Flat => {
+                        let required_fields = self.form_required_field_names(op)?;
+                        (
+                            quote! { decode_form_body },
+                            Some(quote! { &[#(#required_fields),*], }),
+                        )
+                    }
+                    FormDecoding::Bracketed => (quote! { decode_bracketed_form_body }, None),
+                };
                 let required = op.request_body_required;
                 let max_body_bytes = self.server.validation.max_body_bytes;
                 body_decode = quote! {
                     let body: ::std::option::Option<#body_ty_tokens> =
-                        match super::validation::decode_form_body::<#body_ty_tokens>(
+                        match super::validation::#decoder::<#body_ty_tokens>(
                             __request,
                             #target,
                             #media_type,
                             #required,
                             #max_body_bytes,
                             &[#(#allowed_fields),*],
-                            &[#(#required_fields),*],
+                            #required_fields
                         ).await {
                             Ok(body) => body,
                             Err(rejection) => return ::axum::response::IntoResponse::into_response(rejection),
@@ -2654,14 +2893,18 @@ impl<'a> ServerCodegen<'a> {
     /// Per-op `<Op>Query` struct emitted into router.rs when the op
     /// has any query parameters. An operation-specific decoder fills it from
     /// Axum's raw query so repeated and structured keys remain observable.
-    fn emit_query_struct(&self, op: &OperationInfo) -> Option<TokenStream> {
+    fn emit_query_struct(
+        &self,
+        op: &OperationInfo,
+        validation_bundle: Option<&super::validation::ValidationBundle>,
+    ) -> Result<Option<TokenStream>, ServerCodegenError> {
         let query_params: Vec<&_> = op
             .parameters
             .iter()
             .filter(|p| p.location == "query")
             .collect();
         if query_params.is_empty() {
-            return None;
+            return Ok(None);
         }
         let ident = format_ident!("{}Query", op.operation_id.to_pascal_case());
         let decode_ident = format_ident!("__decode_{}_query", op.operation_id.to_snake_case());
@@ -2995,6 +3238,32 @@ impl<'a> ServerCodegen<'a> {
                         }
                     }
                 }
+                Some(QuerySerialization::DeepObjectArray { .. }) => quote! {
+                    let #field_ident = __query_bracketed_array(&__pairs, #wire_name)?
+                        .map(|values| {
+                            values
+                                .into_iter()
+                                .map(|raw| __decode_query_scalar(raw, #wire_name))
+                                .collect::<::std::result::Result<Vec<_>, _>>()
+                        })
+                        .transpose()?;
+                },
+                Some(QuerySerialization::DeepObjectValue) => {
+                    let location = parameter_location("query", wire_name);
+                    let target = self
+                        .validation_target(validation_bundle, op, "query", Some(wire_name))?
+                        .ok_or_else(|| {
+                            ServerCodegenError::Internal(
+                                "nested deepObject query lost its validation target".to_string(),
+                            )
+                        })?;
+                    quote! {
+                        let #field_ident = super::validation::decode_bracketed_query(
+                            &__pairs, #wire_name, #target, #location,
+                        )
+                        .map_err(|_| format!("invalid value for query parameter `{}`", #wire_name))?;
+                    }
+                }
                 Some(QuerySerialization::FormArray { .. }) => quote! {
                     let #field_ident = match (
                         __query_one(&__pairs, #wire_name)?,
@@ -3322,7 +3591,7 @@ impl<'a> ServerCodegen<'a> {
             " Query parameters for `{} {}` (operationId `{}`).",
             op.method, op.path, op.operation_id
         );
-        Some(quote! {
+        Ok(Some(quote! {
             #[doc = #doc]
             #[derive(Debug, Default)]
             pub struct #ident {
@@ -3341,7 +3610,7 @@ impl<'a> ServerCodegen<'a> {
                     #(#field_idents),*
                 })
             }
-        })
+        }))
     }
 
     fn emit_errors(
@@ -4095,6 +4364,21 @@ fn body_type(op: &OperationInfo) -> Option<String> {
         Some(RequestBodyContent::TextPlain { .. }) => Some("String".to_string()),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormDecoding {
+    /// Every field is one scalar `key=value` pair.
+    Flat,
+    /// Some field needs its schema to be decoded, such as `items[0][price]`.
+    Bracketed,
+}
+
+fn has_deep_object_value(operation: &OperationInfo) -> bool {
+    operation
+        .parameters
+        .iter()
+        .any(|parameter| parameter.query_serialization == Some(QuerySerialization::DeepObjectValue))
 }
 
 fn group_by_tag<'a>(ops: &[&'a OperationInfo]) -> BTreeMap<String, Vec<&'a OperationInfo>> {

@@ -20,6 +20,10 @@ when correcting output that was wrong or incomplete on the wire.
 - `validate` accepts `--quiet` and `--json` (#30).
 - `generate` prints `cargo add` commands equivalent to `REQUIRED_DEPS.toml` (#31).
 - A Nix flake exposes the CLI and a development shell (#135).
+- Generated servers decode nested form bodies and query parameters declared with
+  `style: deepObject`, such as `items[0][price]=p_1`, using the schema to choose
+  each value's type. 586 of the 587 operations in the bundled Stripe
+  spec now generate a server.
 
 ### Fixed
 
@@ -37,6 +41,11 @@ when correcting output that was wrong or incomplete on the wire.
   Streaming methods and caller-supplied clients are exempt (#138). When retries
   are also configured, a timed-out call is sent again, **including `POST`**; see
   the README before regenerating.
+- Generated clients send nested `style: deepObject` form fields as bracketed keys.
+  Setting such a field previously failed with a serialization error.
+- `style: deepObject` query parameters that hold an array or a union are typed.
+  **This changes generated client signatures**: Stripe's `expand` is now
+  `Vec<String>` instead of a pre-encoded string.
 - Multipart requests work when retries are configured. They are sent once,
   because their bodies cannot be replayed (#139).
 - Generated servers use the spec's model when its name matches a type the server

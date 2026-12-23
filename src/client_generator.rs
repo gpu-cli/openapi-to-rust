@@ -694,6 +694,151 @@ impl CodeGenerator {
         }
     }
 
+    /// Encoder for nested `style=deepObject` values, emitted only when an
+    /// operation sends one.
+    fn generate_bracketed_pair_encoder(&self, operations: &[&OperationInfo]) -> TokenStream {
+        use crate::analysis::{QuerySerialization, RequestBodyContent};
+        let used_by_form = operations.iter().any(|op| {
+            matches!(
+                &op.request_body,
+                Some(RequestBodyContent::FormUrlEncoded { deep_object_fields, .. })
+                    if !deep_object_fields.is_empty()
+            )
+        });
+        let used_by_query = operations.iter().any(|op| {
+            op.parameters.iter().any(|parameter| {
+                parameter.query_serialization == Some(QuerySerialization::DeepObjectValue)
+            })
+        });
+        if !used_by_form && !used_by_query {
+            return TokenStream::new();
+        }
+        let form_helper = used_by_form.then(|| {
+            quote! {
+                fn __bracketed_form<T: serde::Serialize>(
+                    request: &T,
+                    deep_object_fields: &[&str],
+                ) -> Result<Vec<(String, String)>, HttpError> {
+                    let form = __bracketed_source(request)?;
+                    let fields = form.as_object().ok_or_else(|| {
+                        HttpError::serialization_error("a form body must be an object")
+                    })?;
+                    let mut pairs = Vec::new();
+                    for (name, value) in fields {
+                        let is_nested = value.is_array() || value.is_object();
+                        if is_nested && !deep_object_fields.contains(&name.as_str()) {
+                            return Err(HttpError::serialization_error(format!(
+                                "form field `{name}` is nested but not declared `style: deepObject`"
+                            )));
+                        }
+                        __push_bracketed_pairs(name.clone(), value, &mut pairs)?;
+                    }
+                    Ok(pairs)
+                }
+            }
+        });
+        let source = if self.config().types.float_precision
+            == crate::type_mapping::FloatPrecision::F32
+        {
+            quote! {
+                fn __bracketed_source<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, HttpError> {
+                    let mut exact = serde_json::to_value(value).map_err(HttpError::serialization_error)?;
+                    let printed = serde_json::to_vec(value)
+                        .and_then(|json| serde_json::from_slice(&json))
+                        .map_err(HttpError::serialization_error)?;
+                    __restore_f32(&mut exact, &printed);
+                    Ok(exact)
+                }
+
+                // `serde_json::Value` widens an `f32`: 0.1 becomes
+                // 0.10000000149011612. JSON text prints an `f32` as 0.1, so a
+                // number that differs from its own text came from one. An `f64`
+                // can only differ by rounding in the last digit.
+                fn __restore_f32(exact: &mut serde_json::Value, printed: &serde_json::Value) {
+                    match (exact, printed) {
+                        (serde_json::Value::Array(exact), serde_json::Value::Array(printed)) => {
+                            for (exact, printed) in exact.iter_mut().zip(printed) {
+                                __restore_f32(exact, printed);
+                            }
+                        }
+                        (serde_json::Value::Object(exact), serde_json::Value::Object(printed)) => {
+                            for (name, exact) in exact.iter_mut() {
+                                if let Some(printed) = printed.get(name) {
+                                    __restore_f32(exact, printed);
+                                }
+                            }
+                        }
+                        (exact, printed) => {
+                            let (Some(wide), Some(text)) = (exact.as_f64(), printed.as_f64()) else {
+                                return;
+                            };
+                            if exact.is_f64() && (wide - text).abs() > wide.abs() * 1e-15 {
+                                if let Ok(narrow) = (wide as f32).to_string().parse::<f64>() {
+                                    *exact = serde_json::Value::from(narrow);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            quote! {
+                fn __bracketed_source<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, HttpError> {
+                    serde_json::to_value(value).map_err(HttpError::serialization_error)
+                }
+            }
+        };
+        quote! {
+            #form_helper
+
+            #source
+
+            // Sends nested values as bracketed keys: `items[0][price]=p_1`.
+            // Unset fields are skipped, and `key[]=` marks an empty container.
+            fn __push_bracketed_pairs(
+                key: String,
+                value: &serde_json::Value,
+                pairs: &mut Vec<(String, String)>,
+            ) -> Result<(), HttpError> {
+                let start = pairs.len();
+                match value {
+                    serde_json::Value::Null => {}
+                    serde_json::Value::String(text) => pairs.push((key, text.clone())),
+                    serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                        pairs.push((key, value.to_string()));
+                    }
+                    serde_json::Value::Array(items) => {
+                        for (index, item) in items.iter().enumerate() {
+                            if item.is_null() {
+                                return Err(HttpError::serialization_error(format!(
+                                    "`{key}` holds a null item, which bracketed keys cannot express"
+                                )));
+                            }
+                            __push_bracketed_pairs(format!("{key}[{index}]"), item, pairs)?;
+                        }
+                        if pairs.len() == start {
+                            pairs.push((format!("{key}[]"), String::new()));
+                        }
+                    }
+                    serde_json::Value::Object(fields) => {
+                        for (name, field) in fields {
+                            if name.is_empty() || name.contains(['[', ']']) {
+                                return Err(HttpError::serialization_error(format!(
+                                    "`{key}` has a key that is empty or contains a bracket"
+                                )));
+                            }
+                            __push_bracketed_pairs(format!("{key}[{name}]"), field, pairs)?;
+                        }
+                        if pairs.len() == start {
+                            pairs.push((format!("{key}[]"), String::new()));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Generate every operation-owned client artifact from one resolved
     /// operation slice, including any required path encoder. This keeps helpers,
     /// methods, parameter enums, and typed errors in lockstep for selective clients.
@@ -704,6 +849,7 @@ impl CodeGenerator {
     ) -> TokenStream {
         let param_enums = self.generate_param_enum_types(operations);
         let reserved_path_encoder = self.generate_reserved_path_encoder(operations);
+        let bracketed_pair_encoder = self.generate_bracketed_pair_encoder(operations);
 
         let op_error_enums: Vec<TokenStream> = operations
             .iter()
@@ -732,6 +878,8 @@ impl CodeGenerator {
 
         quote! {
             #reserved_path_encoder
+
+            #bracketed_pair_encoder
 
             #param_enums
 
@@ -1601,6 +1749,7 @@ impl CodeGenerator {
             Some(
                 crate::analysis::QuerySerialization::FormExplodedArray { .. }
                     | crate::analysis::QuerySerialization::FormArray { .. }
+                    | crate::analysis::QuerySerialization::DeepObjectArray { .. }
                     | crate::analysis::QuerySerialization::SimpleHeaderArray { .. },
             )
         ) && Self::param_uses_as_ref_str(parameter)
@@ -2868,6 +3017,32 @@ impl CodeGenerator {
                     }
                     continue;
                 }
+                Some(
+                    serialization @ (QuerySerialization::DeepObjectArray { .. }
+                    | QuerySerialization::DeepObjectValue),
+                ) => {
+                    let apply = if matches!(serialization, QuerySerialization::DeepObjectValue) {
+                        quote! {
+                            let value = __bracketed_source(&v)?;
+                            __push_bracketed_pairs(#param_key.to_string(), &value, &mut query_params)?;
+                        }
+                    } else {
+                        quote! {
+                            if v.is_empty() {
+                                query_params.push((format!("{}[]", #param_key), String::new()));
+                            }
+                            for (index, item) in v.iter().enumerate() {
+                                query_params.push((format!("{}[{}]", #param_key, index), item.to_string()));
+                            }
+                        }
+                    };
+                    param_building.push(if param.required {
+                        quote! {{ let v = #param_name; #apply }}
+                    } else {
+                        quote! { if let Some(v) = #param_name { #apply } }
+                    });
+                    continue;
+                }
                 Some(QuerySerialization::FormArray { .. }) => {
                     // `?tags=a,b,c` — one comma-joined pair. Empty vectors
                     // use the shared `tags[]=` zero-cardinality marker.
@@ -3186,6 +3361,7 @@ impl CodeGenerator {
         if let Some(
             QuerySerialization::FormExplodedArray { item_type }
             | QuerySerialization::FormArray { item_type }
+            | QuerySerialization::DeepObjectArray { item_type }
             | QuerySerialization::SimpleHeaderArray { item_type },
         ) = &param.query_serialization
         {
@@ -3755,6 +3931,19 @@ impl CodeGenerator {
                 quote! {
                     req = req
                         .body(serde_json::to_vec(&request).map_err(HttpError::serialization_error)?)
+                        .header("content-type", #media_type);
+                },
+            ),
+            RequestBodyContent::FormUrlEncoded {
+                media_type,
+                deep_object_fields,
+                ..
+            } if !deep_object_fields.is_empty() => (
+                quote! { request },
+                quote! {
+                    let form_pairs = __bracketed_form(&request, &[#(#deep_object_fields),*])?;
+                    req = req
+                        .body(serde_urlencoded::to_string(&form_pairs).map_err(HttpError::serialization_error)?)
                         .header("content-type", #media_type);
                 },
             ),

@@ -28,6 +28,9 @@ pub(crate) struct ValidationBundle {
     pub(crate) draft: ValidationDraft,
     pub(crate) targets: Vec<ValidationTarget>,
     pub(crate) has_form_body: bool,
+    /// Some operation decodes `style=deepObject` values with the schema. Set
+    /// by the server generator, which owns that decision.
+    pub(crate) uses_bracketed_decoder: bool,
 }
 
 impl ValidationBundle {
@@ -225,6 +228,7 @@ pub(crate) fn prepare_validation_bundle(
                 Some(RequestBodyContent::FormUrlEncoded { .. })
             )
         }),
+        uses_bracketed_decoder: false,
     })
 }
 
@@ -752,6 +756,106 @@ fn emit_transport_decoders(has_binary_body: bool, has_text_body: bool) -> TokenS
     }
 }
 
+/// Decoding of `style=deepObject` values. Unlike flat forms, these need the
+/// schema first: `count=5` is a number or a string depending on its type.
+fn emit_bracketed_decoder(has_form_body: bool) -> TokenStream {
+    let runtime = match syn::parse_file(include_str!("bracketed.rs")) {
+        Ok(file) => {
+            let items = file.items;
+            quote! { #(#items)* }
+        }
+        Err(error) => error.to_compile_error(),
+    };
+    let form_decoder = has_form_body.then(|| {
+        quote! {
+            #[allow(clippy::too_many_arguments)]
+            pub(crate) async fn decode_bracketed_form_body<T>(
+                request: ::axum::extract::Request,
+                target: &str,
+                expected_media_type: &str,
+                required: bool,
+                max_body_bytes: usize,
+                allowed_fields: &[&str],
+            ) -> ::std::result::Result<::std::option::Option<T>, RequestValidationRejection>
+            where
+                T: ::serde::de::DeserializeOwned,
+            {
+                let Some(bytes) =
+                    read_form_body(request, expected_media_type, required, max_body_bytes).await?
+                else {
+                    return Ok(None);
+                };
+                let raw = ::std::str::from_utf8(&bytes).map_err(|_| malformed_parameter("/body"))?;
+                validate_urlencoded(raw).map_err(|_| malformed_parameter("/body"))?;
+                let pairs: ::std::vec::Vec<(String, String)> =
+                    ::url::form_urlencoded::parse(raw.as_bytes()).into_owned().collect();
+                if pairs.iter().any(|(key, _)| !allowed_fields.contains(&bracketed::field_name(key))) {
+                    return Err(schema_parameter_problem(
+                        "/body", "additional_properties", "contains unsupported properties",
+                    ));
+                }
+                let (document, schema) = bracketed_schema(target)?;
+                let instance = bracketed::decode_object(&pairs, document, schema)
+                    .map_err(|_| malformed_parameter("/body"))?;
+                validate(target, "/body", &instance)?;
+                // The Rust type can be narrower than the schema: `i32`, `Uuid`.
+                let typed = ::serde_json::from_value(instance)
+                    .map_err(|_| schema_parameter_problem("/body", "invalid_value", "is invalid"))?;
+                Ok(Some(typed))
+            }
+        }
+    });
+    quote! {
+        /// Decodes `style=deepObject` keys such as `items[0][price]`.
+        mod bracketed {
+            #runtime
+        }
+
+        static VALIDATION_DOCUMENT: ::std::sync::LazyLock<::serde_json::Value> =
+            ::std::sync::LazyLock::new(|| {
+                ::serde_json::from_str(VALIDATION_SCHEMA).unwrap_or_default()
+            });
+
+        fn bracketed_schema(
+            target: &str,
+        ) -> ::std::result::Result<
+            (&'static ::serde_json::Value, &'static ::serde_json::Value),
+            RequestValidationRejection,
+        > {
+            let document = &*VALIDATION_DOCUMENT;
+            target
+                .strip_prefix('#')
+                .and_then(|pointer| document.pointer(pointer))
+                .map(|schema| (document, schema))
+                .ok_or_else(generated_contract_error)
+        }
+
+        /// Decodes and validates one `style=deepObject` query parameter.
+        pub(crate) fn decode_bracketed_query<T>(
+            pairs: &[(String, String)],
+            name: &str,
+            target: &str,
+            location: &str,
+        ) -> ::std::result::Result<::std::option::Option<T>, RequestValidationRejection>
+        where
+            T: ::serde::de::DeserializeOwned,
+        {
+            let (document, schema) = bracketed_schema(target)?;
+            let Some(instance) = bracketed::decode_field(pairs, name, document, schema)
+                .map_err(|_| malformed_parameter(location))?
+            else {
+                return Ok(None);
+            };
+            validate(target, location, &instance)?;
+            ::serde_json::from_value(instance)
+                .map(Some)
+                .map_err(|_| schema_parameter_problem(location, "invalid_value", "is invalid"))
+        }
+
+        #form_decoder
+    }
+}
+
 pub(crate) fn emit_validation_module(
     bundle: &ValidationBundle,
     max_errors: usize,
@@ -783,20 +887,11 @@ pub(crate) fn emit_validation_module(
             where
                 T: ::serde::de::DeserializeOwned + ::serde::Serialize,
             {
-                let (parts, body) = request.into_parts();
-                let content_type = parts.headers.get(::axum::http::header::CONTENT_TYPE)
-                    .and_then(|value| value.to_str().ok());
-                if !content_type.is_some_and(|value| media_type_is(value, expected_media_type)) {
-                    if content_type.is_none() && !required {
-                    let bytes = read_body(body, max_body_bytes).await?;
-                        if bytes.is_empty() { return Ok(None); }
-                    }
-                    return Err(unsupported_media_type());
-                }
-            let bytes = read_body(body, max_body_bytes).await?;
-                if bytes.is_empty() {
-                    return if required { Err(missing_parameter("/body")) } else { Ok(None) };
-                }
+                let Some(bytes) =
+                    read_form_body(request, expected_media_type, required, max_body_bytes).await?
+                else {
+                    return Ok(None);
+                };
                 let raw = ::std::str::from_utf8(&bytes).map_err(|_| malformed_parameter("/body"))?;
                 validate_urlencoded(raw).map_err(|_| malformed_parameter("/body"))?;
                 let mut seen = ::std::collections::BTreeSet::new();
@@ -822,6 +917,33 @@ pub(crate) fn emit_validation_module(
                 Ok(Some(typed))
             }
 
+            /// The form's bytes, or `None` for an omitted optional body.
+            async fn read_form_body(
+                request: ::axum::extract::Request,
+                expected_media_type: &str,
+                required: bool,
+                max_body_bytes: usize,
+            ) -> ::std::result::Result<::std::option::Option<::axum::body::Bytes>, RequestValidationRejection> {
+                let (parts, body) = request.into_parts();
+                let content_type = parts.headers.get(::axum::http::header::CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok());
+                if !content_type.is_some_and(|value| media_type_is(value, expected_media_type)) {
+                    if content_type.is_none() && !required {
+                        let bytes = read_body(body, max_body_bytes).await?;
+                        if bytes.is_empty() { return Ok(None); }
+                    }
+                    return Err(unsupported_media_type());
+                }
+                let bytes = read_body(body, max_body_bytes).await?;
+                if !bytes.is_empty() {
+                    Ok(Some(bytes))
+                } else if required {
+                    Err(missing_parameter("/body"))
+                } else {
+                    Ok(None)
+                }
+            }
+
             fn validate_urlencoded(raw: &str) -> ::std::result::Result<(), ()> {
                 let bytes = raw.as_bytes();
                 let mut index = 0;
@@ -838,6 +960,10 @@ pub(crate) fn emit_validation_module(
             }
         }
     });
+
+    let bracketed_decoder = bundle
+        .uses_bracketed_decoder
+        .then(|| emit_bracketed_decoder(bundle.has_form_body));
 
     quote! {
         //! Offline request-schema validators and normalized public rejections.
@@ -907,6 +1033,8 @@ pub(crate) fn emit_validation_module(
         }
 
         #form_decoder
+
+        #bracketed_decoder
 
         #transport_decoders
 

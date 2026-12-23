@@ -8,6 +8,11 @@
 
 use crate::analysis::{OperationInfo, SchemaAnalysis};
 
+#[cfg(test)]
+#[path = "bracketed.rs"]
+mod bracketed_runtime;
+#[cfg(test)]
+mod bracketed_tests;
 pub mod codegen;
 pub mod edit;
 pub mod list;

@@ -812,6 +812,7 @@ fn test_generate_form_urlencoded_operation() {
             schema_name: "TokenRequest".to_string(),
             media_type: "application/x-www-form-urlencoded".to_string(),
             validation_schema: serde_json::Value::Null,
+            deep_object_fields: Default::default(),
         }),
         response_schemas: {
             let mut map = BTreeMap::new();
@@ -984,6 +985,7 @@ fn test_request_body_schema_name_pascal_cased() {
             schema_name: "create_oauth_token".to_string(),
             media_type: "application/x-www-form-urlencoded".to_string(),
             validation_schema: serde_json::Value::Null,
+            deep_object_fields: Default::default(),
         }),
         response_schemas: BTreeMap::new(),
         parameters: vec![],

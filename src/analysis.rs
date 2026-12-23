@@ -341,6 +341,71 @@ fn normalize_untyped(schema_type: &mut SchemaType, depth: usize) {
 }
 
 impl SchemaAnalysis {
+    /// A closed object whose properties are all scalar, so that every value is
+    /// one `key=value` pair.
+    fn is_flat_object(&self, name: &str) -> bool {
+        let Some(SchemaType::Object {
+            properties,
+            additional_properties,
+            ..
+        }) = self.resolved_schema_type(name)
+        else {
+            return false;
+        };
+        !additional_properties.is_open()
+            && properties
+                .values()
+                .all(|property| self.is_scalar(&property.schema_type))
+    }
+
+    pub(crate) fn is_scalar(&self, schema_type: &SchemaType) -> bool {
+        let resolved = match schema_type {
+            SchemaType::Reference { target } => self.resolved_schema_type(target),
+            other => Some(other),
+        };
+        matches!(
+            resolved,
+            Some(
+                SchemaType::Primitive { .. }
+                    | SchemaType::StringEnum { .. }
+                    | SchemaType::ExtensibleEnum { .. }
+            )
+        )
+    }
+
+    fn resolved_schema_type(&self, name: &str) -> Option<&SchemaType> {
+        let mut current = name;
+        let mut visited = HashSet::new();
+        while visited.insert(current) {
+            match &self.schemas.get(current)?.schema_type {
+                SchemaType::Reference { target } => current = target,
+                resolved => return Some(resolved),
+            }
+        }
+        None
+    }
+
+    /// Nested or open deepObject parameters need the general bracketed form.
+    /// This runs once every schema is known, because a parameter can be
+    /// analyzed before the schemas it refers to.
+    fn select_deep_object_forms(&mut self) {
+        let mut operations = std::mem::take(&mut self.operations);
+        for parameter in operations
+            .values_mut()
+            .flat_map(|operation| &mut operation.parameters)
+        {
+            if parameter.query_serialization == Some(QuerySerialization::DeepObject)
+                && parameter
+                    .schema_ref
+                    .as_deref()
+                    .is_some_and(|name| !self.is_flat_object(name))
+            {
+                parameter.query_serialization = Some(QuerySerialization::DeepObjectValue);
+            }
+        }
+        self.operations = operations;
+    }
+
     /// Every generated field that carries `serde_json::Value`, with the reason.
     ///
     /// Derived from the analyzed types rather than recorded as analysis runs,
@@ -1009,6 +1074,10 @@ pub enum RequestBodyContent {
         media_type: String,
         #[serde(skip)]
         validation_schema: Value,
+        /// Fields whose `encoding` declares `style: deepObject`, which sends
+        /// arrays and objects as bracketed keys: `items[0][price]=p_1`.
+        #[serde(skip)]
+        deep_object_fields: BTreeSet<String>,
     },
     Multipart {
         schema_name: String,
@@ -1165,6 +1234,14 @@ pub enum QuerySerialization {
     /// style=deepObject (explode=true) object: bracketed keys —
     /// `?filter[color]=red`.
     DeepObject,
+    /// style=deepObject array of scalars: `?expand[0]=a&expand[1]=b`, with
+    /// `?expand[]=a` also accepted. OpenAPI leaves arrays undefined for this
+    /// style; this is the form Stripe and other APIs that declare it use.
+    /// Parameter typed `Vec<item_type>`.
+    DeepObjectArray { item_type: ArrayItemType },
+    /// Any other style=deepObject schema, such as a nested object or a union
+    /// of an object and a scalar: `?created[gte]=5` or `?created=5`.
+    DeepObjectValue,
     /// style=form + explode=true array: repeated pairs — `?tags=a&tags=b`.
     /// Parameter typed `Vec<item_type>`.
     FormExplodedArray { item_type: ArrayItemType },
@@ -1209,6 +1286,12 @@ pub enum ArrayItemType {
         schema_name: String,
         properties: Vec<QueryStructProperty>,
     },
+}
+
+impl ArrayItemType {
+    fn is_scalar(&self) -> bool {
+        matches!(self, Self::Scalar(_) | Self::SchemaRef(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -2378,6 +2461,7 @@ impl SchemaAnalyzer {
         }
 
         disambiguate_analyzed_schema_names(&mut analysis, &self.schemas);
+        analysis.select_deep_object_forms();
         retype_multipart_file_fields(&mut analysis);
 
         // Snapshot the type-mapper's used-features set so the
@@ -8236,12 +8320,26 @@ impl SchemaAnalyzer {
                                 .unwrap_or(
                                     serde_json::to_value(s).map_err(GeneratorError::ParseError)?,
                                 );
+                            let deep_object_fields = request_body
+                                .content
+                                .as_ref()
+                                .and_then(|content| content.get(content_type))
+                                .and_then(|media_type| media_type.encoding.as_ref())
+                                .into_iter()
+                                .flatten()
+                                .filter(|(_, encoding)| {
+                                    encoding.style.as_deref() == Some("deepObject")
+                                        && encoding.explode != Some(false)
+                                })
+                                .map(|(field, _)| field.clone())
+                                .collect();
                             Some(
                                 self.resolve_or_inline_schema(s, operation_id, "Request")
                                     .map(|name| RequestBodyContent::FormUrlEncoded {
                                         schema_name: name,
                                         media_type: content_type.to_string(),
                                         validation_schema,
+                                        deep_object_fields,
                                     })?,
                             )
                         }
@@ -9074,6 +9172,22 @@ impl SchemaAnalyzer {
                         } else {
                             object_serialization.clone()
                         };
+                    } else if is_query
+                        && deep_object
+                        && let Some(item_type) = self
+                            .referenced_array_param_item_type(name)
+                            .filter(ArrayItemType::is_scalar)
+                    {
+                        schema_ref = Some(name.to_string());
+                        query_serialization =
+                            Some(QuerySerialization::DeepObjectArray { item_type });
+                    } else if is_query
+                        && deep_object
+                        && (self.referenced_schema_is_array(name)
+                            || self.referenced_schema_is_composed_query_shape(name))
+                    {
+                        schema_ref = Some(name.to_string());
+                        query_serialization = Some(QuerySerialization::DeepObjectValue);
                     } else if (is_query && form_style || is_simple_header)
                         && let Some(item_type) = self.referenced_array_param_item_type(name)
                     {
@@ -9092,6 +9206,33 @@ impl SchemaAnalyzer {
                         });
                     }
                 }
+            } else if is_query
+                && deep_object
+                && let Some(item_type) = self
+                    .array_param_item_type(schema)
+                    .filter(ArrayItemType::is_scalar)
+            {
+                query_serialization = Some(QuerySerialization::DeepObjectArray { item_type });
+            } else if is_query
+                && deep_object
+                && (matches!(
+                    schema,
+                    crate::openapi::Schema::AnyOf { .. }
+                        | crate::openapi::Schema::OneOf { .. }
+                        | crate::openapi::Schema::AllOf { .. }
+                ) || matches!(
+                    schema.schema_type(),
+                    Some(crate::openapi::SchemaType::Array)
+                ))
+            {
+                let synthetic_name = format!(
+                    "{}{}",
+                    operation_id.replace('.', "_").to_pascal_case(),
+                    name.to_pascal_case()
+                );
+                schema_ref =
+                    Some(self.add_inline_schema(&synthetic_name, schema, &mut HashSet::new())?);
+                query_serialization = Some(QuerySerialization::DeepObjectValue);
             } else if object_serialization.is_some() && Self::schema_is_inline_object(schema) {
                 // Inline object schema on a query parameter with a generated
                 // wire style: synthesize a struct (e.g. `FindWidgetsFilter`)
@@ -9200,7 +9341,10 @@ impl SchemaAnalyzer {
                 {
                     Some("style=deepObject with explode=false is undefined by OpenAPI".to_string())
                 } else if param.style.as_deref() == Some("deepObject") && !is_object {
-                    Some("style=deepObject is defined only for object query parameters".to_string())
+                    Some(
+                        "style=deepObject needs an object, array, or union query schema"
+                            .to_string(),
+                    )
                 } else if is_object {
                     Some(format!(
                         "object query parameters do not support style={}",
@@ -10288,6 +10432,7 @@ fn rewrite_query_serialization_schema_names(
     match serialization {
         QuerySerialization::FormExplodedArray { item_type }
         | QuerySerialization::FormArray { item_type }
+        | QuerySerialization::DeepObjectArray { item_type }
         | QuerySerialization::SimpleHeaderArray { item_type } => {
             rewrite_array_item_type_schema_names(item_type, aliases);
         }
