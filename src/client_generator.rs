@@ -694,6 +694,58 @@ impl CodeGenerator {
         }
     }
 
+    /// Encoder for nested `style=deepObject` values, emitted only when an
+    /// operation sends one.
+    fn generate_bracketed_pair_encoder(operations: &[&OperationInfo]) -> TokenStream {
+        use crate::analysis::{QuerySerialization, RequestBodyContent};
+        let used = operations.iter().any(|op| {
+            matches!(
+                &op.request_body,
+                Some(RequestBodyContent::FormUrlEncoded { deep_object_fields, .. })
+                    if !deep_object_fields.is_empty()
+            ) || op.parameters.iter().any(|parameter| {
+                parameter.query_serialization == Some(QuerySerialization::DeepObjectValue)
+            })
+        });
+        if !used {
+            return TokenStream::new();
+        }
+        quote! {
+            // Sends nested values as bracketed keys: `items[0][price]=p_1`.
+            // Unset fields are skipped, and `key[]=` marks an empty container.
+            fn __push_bracketed_pairs(
+                key: String,
+                value: &serde_json::Value,
+                pairs: &mut Vec<(String, String)>,
+            ) {
+                let start = pairs.len();
+                match value {
+                    serde_json::Value::Null => return,
+                    serde_json::Value::String(text) => pairs.push((key, text.clone())),
+                    serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                        pairs.push((key, value.to_string()));
+                    }
+                    serde_json::Value::Array(items) => {
+                        for (index, item) in items.iter().enumerate() {
+                            __push_bracketed_pairs(format!("{key}[{index}]"), item, pairs);
+                        }
+                        if pairs.len() == start {
+                            pairs.push((format!("{key}[]"), String::new()));
+                        }
+                    }
+                    serde_json::Value::Object(fields) => {
+                        for (name, field) in fields {
+                            __push_bracketed_pairs(format!("{key}[{name}]"), field, pairs);
+                        }
+                        if pairs.len() == start {
+                            pairs.push((format!("{key}[]"), String::new()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Generate every operation-owned client artifact from one resolved
     /// operation slice, including any required path encoder. This keeps helpers,
     /// methods, parameter enums, and typed errors in lockstep for selective clients.
@@ -704,6 +756,7 @@ impl CodeGenerator {
     ) -> TokenStream {
         let param_enums = self.generate_param_enum_types(operations);
         let reserved_path_encoder = self.generate_reserved_path_encoder(operations);
+        let bracketed_pair_encoder = Self::generate_bracketed_pair_encoder(operations);
 
         let op_error_enums: Vec<TokenStream> = operations
             .iter()
@@ -732,6 +785,8 @@ impl CodeGenerator {
 
         quote! {
             #reserved_path_encoder
+
+            #bracketed_pair_encoder
 
             #param_enums
 
@@ -1601,6 +1656,7 @@ impl CodeGenerator {
             Some(
                 crate::analysis::QuerySerialization::FormExplodedArray { .. }
                     | crate::analysis::QuerySerialization::FormArray { .. }
+                    | crate::analysis::QuerySerialization::DeepObjectArray { .. }
                     | crate::analysis::QuerySerialization::SimpleHeaderArray { .. },
             )
         ) && Self::param_uses_as_ref_str(parameter)
@@ -2868,6 +2924,33 @@ impl CodeGenerator {
                     }
                     continue;
                 }
+                Some(
+                    serialization @ (QuerySerialization::DeepObjectArray { .. }
+                    | QuerySerialization::DeepObjectValue),
+                ) => {
+                    let apply = if matches!(serialization, QuerySerialization::DeepObjectValue) {
+                        quote! {
+                            let value = serde_json::to_value(&v)
+                                .map_err(HttpError::serialization_error)?;
+                            __push_bracketed_pairs(#param_key.to_string(), &value, &mut query_params);
+                        }
+                    } else {
+                        quote! {
+                            if v.is_empty() {
+                                query_params.push((format!("{}[]", #param_key), String::new()));
+                            }
+                            for (index, item) in v.iter().enumerate() {
+                                query_params.push((format!("{}[{}]", #param_key, index), item.to_string()));
+                            }
+                        }
+                    };
+                    param_building.push(if param.required {
+                        quote! {{ let v = #param_name; #apply }}
+                    } else {
+                        quote! { if let Some(v) = #param_name { #apply } }
+                    });
+                    continue;
+                }
                 Some(QuerySerialization::FormArray { .. }) => {
                     // `?tags=a,b,c` — one comma-joined pair. Empty vectors
                     // use the shared `tags[]=` zero-cardinality marker.
@@ -3186,6 +3269,7 @@ impl CodeGenerator {
         if let Some(
             QuerySerialization::FormExplodedArray { item_type }
             | QuerySerialization::FormArray { item_type }
+            | QuerySerialization::DeepObjectArray { item_type }
             | QuerySerialization::SimpleHeaderArray { item_type },
         ) = &param.query_serialization
         {
@@ -3755,6 +3839,24 @@ impl CodeGenerator {
                 quote! {
                     req = req
                         .body(serde_json::to_vec(&request).map_err(HttpError::serialization_error)?)
+                        .header("content-type", #media_type);
+                },
+            ),
+            RequestBodyContent::FormUrlEncoded {
+                media_type,
+                deep_object_fields,
+                ..
+            } if !deep_object_fields.is_empty() => (
+                quote! { request },
+                quote! {
+                    let form = serde_json::to_value(&request)
+                        .map_err(HttpError::serialization_error)?;
+                    let mut form_pairs: Vec<(String, String)> = Vec::new();
+                    for (name, value) in form.as_object().into_iter().flatten() {
+                        __push_bracketed_pairs(name.clone(), value, &mut form_pairs);
+                    }
+                    req = req
+                        .body(serde_urlencoded::to_string(&form_pairs).map_err(HttpError::serialization_error)?)
                         .header("content-type", #media_type);
                 },
             ),

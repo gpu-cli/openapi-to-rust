@@ -151,11 +151,11 @@ microsoft-graph/client.rs                             112611097  2748030 5ca1588
 microsoft-graph/mod.rs                                      456       17 b99d7781b4460b5d
 microsoft-graph/types.rs                               15018406   375492 1ba6b8aed7f83025
 modern-treasury/REQUIRED_DEPS.toml                          746       17 7f467fcbfe949464
-modern-treasury/client.rs                                983152    26411 e766136d6471e696
+modern-treasury/client.rs                                948073    25567 1a55b80735037c74
 modern-treasury/mod.rs                                      456       17 5f336a50419a709b
 modern-treasury/types.rs                                 998525    26398 6987bdb1d3b9decc
 openai/REQUIRED_DEPS.toml                                   648       15 a3db003e7f3781e2
-openai/client.rs                                        1255445    33621 d15d02a262210d4e
+openai/client.rs                                        1255588    33629 c365c86206eb23ed
 openai/mod.rs                                               438       17 59c0207149335235
 openai/types.rs                                         6324055   142384 92dd008cf3c91e1b
 opencode/REQUIRED_DEPS.toml                                 576       14 9228e95d38f5078e
@@ -187,7 +187,7 @@ sentry/client.rs                                        1024052    26500 66206d5
 sentry/mod.rs                                               438       17 2bdd2d5164ca444f
 sentry/types.rs                                         2419789    67164 9f1bedbdba588393
 snyk/REQUIRED_DEPS.toml                                     688       17 9c8fe0ad1f161983
-snyk/client.rs                                          1959268    50710 6abd65b617ef1408
+snyk/client.rs                                          1951408    50506 517dcf7ed59a46f5
 snyk/mod.rs                                                 434       17 eec62ea6f01f40f6
 snyk/types.rs                                           2776763    60807 4a53a982552191fe
 spotify/REQUIRED_DEPS.toml                                  579       14 9277be96334b3809
@@ -199,15 +199,15 @@ storyden/client.rs                                      1080692    28399 01c62ed
 storyden/mod.rs                                             442       17 ff7a510276d50e59
 storyden/types.rs                                        885897    20089 e135fea6a7c75476
 stripe/REQUIRED_DEPS.toml                                   627       15 265f2c061bc1155c
-stripe/client.rs                                        2993176    77779 056f679738a473c0
+stripe/client.rs                                        3167529    81276 c16b6974a749cca6
 stripe/mod.rs                                               438       17 cafa363545854cd3
-stripe/types.rs                                        10232109   250797 c5cacdd3c971f6cb
+stripe/types.rs                                        10279610   252112 b692d4688aabc19e
 supabase/REQUIRED_DEPS.toml                                 771       18 5dbdfe553bf9dbeb
 supabase/client.rs                                       628819    16990 49aecdfdcc4ba079
 supabase/mod.rs                                             442       17 331ec75d430bc0a8
 supabase/types.rs                                        503423    14028 ace6a3daf76f1d16
 telnyx/REQUIRED_DEPS.toml                                   800       20 cb118ed14994d373
-telnyx/client.rs                                        5601895   147027 f63739a1886d1513
+telnyx/client.rs                                        5537696   145355 b762d237863c3090
 telnyx/mod.rs                                               438       17 f3a44d93d532e621
 telnyx/types.rs                                         4487227   107080 f878cf5a819fb8b2
 terminal-shop/REQUIRED_DEPS.toml                            529       14 241dda1403a4b0ba
@@ -235,4 +235,4 @@ writer/client.rs                                         196538     5149 f2667d2
 writer/mod.rs                                               438       17 0435bf1552e493d1
 writer/types.rs                                          198388     4874 cd69fe4894818e4c
 #
-# specs: 56   files: 224   bytes: 335121200
+# specs: 56   files: 224   bytes: 335236059

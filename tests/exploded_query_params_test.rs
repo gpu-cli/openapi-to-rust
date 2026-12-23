@@ -228,9 +228,9 @@ fn deep_object_style_serializes_bracketed_keys() {
 }
 
 #[test]
-fn deep_object_array_keeps_string_fallback() {
-    // deepObject on an *array* schema (stripe's `expand[]`) is undefined in
-    // OAS 3.x — keeps the opaque string fallback.
+fn deep_object_array_sends_indexed_keys() {
+    // OAS 3.x leaves deepObject arrays undefined; Stripe's `expand` declares
+    // one and its own SDKs send `expand[0]=...`.
     let code = generate_methods(spec_with_filter_param(json!({
         "name": "expand",
         "in": "query",
@@ -240,8 +240,12 @@ fn deep_object_array_keeps_string_fallback() {
     })));
 
     assert!(
-        code.contains("expand : Option < impl AsRef < str > >"),
-        "deepObject array param should keep the string fallback; got:\n{code}"
+        code.contains("expand : Option < Vec < String > >"),
+        "deepObject array param should be typed Vec<String>; got:\n{code}"
+    );
+    assert!(
+        code.contains("format ! (\"{}[{}]\" , \"expand\" , index)"),
+        "deepObject array must emit indexed keys; got:\n{code}"
     );
 }
 

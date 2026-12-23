@@ -124,7 +124,32 @@ joining the public response to internal telemetry.
 ## Supported inputs
 
 The generated server validates JSON bodies and supported scalar path, query,
-header, and cookie parameters. Form-urlencoded bodies are supported for closed,
-flat objects with scalar fields. Multipart, text, and octet-stream bodies are
+header, and cookie parameters. Form-urlencoded bodies are supported for closed
+objects. Fields that hold arrays or objects need `style: deepObject` in the media
+type's `encoding`; see below. Multipart, text, and octet-stream bodies are
 decoded and size-limited. Unsupported aggregate serialization shapes produce
 generation errors rather than silently weakening the contract.
+
+### Nested form and query values
+
+`style: deepObject` is decoded from bracketed keys in form fields and query
+parameters. OpenAPI defines the style only for flat objects. For arrays and
+deeper nesting, the generator follows the convention used by Stripe and others:
+
+| Value | Wire form |
+| --- | --- |
+| Nested object | `shipping[address][city]=Oslo` |
+| Array | `expand[0]=a&expand[1]=b`, or `expand[]=a&expand[]=b` |
+| Array of objects | `items[0][price]=p_1&items[0][quantity]=2` |
+| Empty array or object | `items[]=` |
+
+Generated clients send indexed keys. Gaps between indices are closed up.
+
+Form text carries no types, so the schema decides them: `quantity=2` becomes a
+number for `type: integer` and stays a string for `type: string`. For `anyOf` and
+`oneOf`, the first branch that fits the text wins. The decoded value is then
+validated like a JSON body, so locations read `/body/items/0/quantity`.
+
+Conflicting or ambiguous keys, such as `a=1&a[b]=2` or `items[][price]=p_1`, are
+rejected with `400`, as are keys nested more than 32 levels deep. Nested query
+objects and unions require `server.validation.enabled = true`.
