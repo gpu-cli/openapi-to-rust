@@ -798,8 +798,9 @@ fn emit_bracketed_decoder(has_form_body: bool) -> TokenStream {
                 let instance = bracketed::decode_object(&pairs, document, schema)
                     .map_err(|_| malformed_parameter("/body"))?;
                 validate(target, "/body", &instance)?;
+                // The Rust type can be narrower than the schema: `i32`, `Uuid`.
                 let typed = ::serde_json::from_value(instance)
-                    .map_err(|_| generated_contract_error())?;
+                    .map_err(|_| schema_parameter_problem("/body", "invalid_value", "is invalid"))?;
                 Ok(Some(typed))
             }
         }
@@ -848,7 +849,7 @@ fn emit_bracketed_decoder(has_form_body: bool) -> TokenStream {
             validate(target, location, &instance)?;
             ::serde_json::from_value(instance)
                 .map(Some)
-                .map_err(|_| generated_contract_error())
+                .map_err(|_| schema_parameter_problem(location, "invalid_value", "is invalid"))
         }
 
         #form_decoder

@@ -797,6 +797,11 @@ impl<'a> ServerCodegen<'a> {
         {
             return Ok(FormDecoding::Flat);
         }
+        if let Some(name) = properties.keys().find(|name| name.contains(['[', ']'])) {
+            return Err(error(format!(
+                "field `{name}` has brackets in its name, which cannot be told apart from nested keys"
+            )));
+        }
         let raw_properties = self.raw_schema_properties(validation_schema);
         for name in properties.keys() {
             let schema = raw_properties
@@ -1316,6 +1321,16 @@ impl<'a> ServerCodegen<'a> {
                         }
                     }
                     Some(QuerySerialization::DeepObjectValue)
+                        if parameter.name.contains(['[', ']']) =>
+                    {
+                        return Err(ServerCodegenError::UnsupportedQueryParameter {
+                            operation_id: operation.operation_id.clone(),
+                            parameter: parameter.name.clone(),
+                            reason: "nested style=deepObject values cannot have brackets in the parameter name"
+                                .to_string(),
+                        });
+                    }
+                    Some(QuerySerialization::DeepObjectValue)
                         if !self.server.validation.enabled =>
                     {
                         return Err(ServerCodegenError::UnsupportedQueryParameter {
@@ -1365,6 +1380,29 @@ impl<'a> ServerCodegen<'a> {
                             second_parameter: parameter.name.clone(),
                         });
                     }
+                }
+            }
+            // A nested value owns every key under its name.
+            for parameter in operation.parameters.iter().filter(|parameter| {
+                matches!(
+                    parameter.query_serialization,
+                    Some(
+                        QuerySerialization::DeepObjectArray { .. }
+                            | QuerySerialization::DeepObjectValue
+                    )
+                )
+            }) {
+                let prefix = format!("{}[", parameter.name);
+                if let Some((key, other)) = claimed_keys
+                    .iter()
+                    .find(|(key, other)| key.starts_with(&prefix) && **other != parameter.name)
+                {
+                    return Err(ServerCodegenError::AmbiguousQueryParameter {
+                        operation_id: operation.operation_id.clone(),
+                        wire_key: key.clone(),
+                        first_parameter: parameter.name.clone(),
+                        second_parameter: other.clone(),
+                    });
                 }
             }
         }

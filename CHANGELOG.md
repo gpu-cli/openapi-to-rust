@@ -22,7 +22,8 @@ when correcting output that was wrong or incomplete on the wire.
 - A Nix flake exposes the CLI and a development shell (#135).
 - Generated servers decode nested form bodies and query parameters declared with
   `style: deepObject`, such as `items[0][price]=p_1`, using the schema to choose
-  each value's type. 611 of Stripe's 612 operations now generate a server.
+  each value's type. 586 of the 587 operations in the bundled Stripe
+  spec now generate a server.
 
 ### Fixed
 

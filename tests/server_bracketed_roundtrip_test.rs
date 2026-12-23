@@ -27,7 +27,12 @@ fn order_schema() -> Value {
                 { "type": "object", "additionalProperties": { "type": "string" } },
                 { "type": "string", "enum": [""] }
             ] },
-            "items": { "type": "array", "items": { "$ref": "#/components/schemas/OrderItem" } }
+            "items": { "type": "array", "items": { "$ref": "#/components/schemas/OrderItem" } },
+            "seats": { "type": "integer", "format": "int32" },
+            "pay": { "anyOf": [
+                { "type": "object", "properties": { "card": { "type": "string" } } },
+                { "type": "object", "properties": { "iban": { "type": "integer" } } }
+            ] }
         }
     })
 }
@@ -42,7 +47,7 @@ fn spec() -> Value {
                 "requestBody": { "required": true, "content": {
                     "application/x-www-form-urlencoded": {
                         "schema": order_schema(),
-                        "encoding": { "expand": deep(), "metadata": deep(), "items": deep() }
+                        "encoding": { "expand": deep(), "metadata": deep(), "items": deep(), "pay": deep() }
                     }
                 } },
                 "responses": { "204": { "description": "ok" } }
@@ -112,6 +117,62 @@ fn a_nested_form_field_without_deep_object_encoding_is_refused() {
     let error = server_error(spec, true, "createOrder");
     assert!(error.contains("field `items`"), "{error}");
     assert!(error.contains("style: deepObject"), "{error}");
+}
+
+#[test]
+fn names_that_look_like_nested_keys_are_refused() {
+    let mut form = spec();
+    form["paths"]["/orders"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]
+        ["schema"]["properties"]["a[b]"] = json!({ "type": "string" });
+    let error = server_error(form, true, "createOrder");
+    assert!(error.contains("field `a[b]`"), "{error}");
+
+    let mut query = spec();
+    query["paths"]["/orders"]["get"]["parameters"][1]["name"] = json!("created[x]");
+    let error = server_error(query, true, "listOrders");
+    assert!(error.contains("created[x]"), "{error}");
+
+    let mut overlap = spec();
+    overlap["paths"]["/orders"]["get"]["parameters"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "name": "created[gte]", "in": "query", "schema": { "type": "string" } }));
+    let error = server_error(overlap, true, "listOrders");
+    assert!(error.contains("created[gte]"), "{error}");
+}
+
+#[test]
+fn a_client_never_brackets_a_field_that_is_not_deep_object() {
+    let temp = tempfile::TempDir::new().unwrap();
+    let mut spec = spec();
+    spec["paths"]["/orders"]["post"]["requestBody"]["content"]["application/x-www-form-urlencoded"]
+        ["encoding"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expand");
+    let config = GeneratorConfig {
+        output_dir: temp.path().to_path_buf(),
+        enable_async_client: true,
+        ..Default::default()
+    };
+    let mut analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
+    let generated = CodeGenerator::new(config)
+        .generate_all(&mut analysis)
+        .unwrap();
+    let client = &generated
+        .files
+        .iter()
+        .find(|file| file.path.ends_with("client.rs"))
+        .unwrap()
+        .content;
+    let call = client
+        .split("__bracketed_form(&request, &[")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .unwrap();
+    assert!(call.contains("\"items\""), "{call}");
+    assert!(!call.contains("\"expand\""), "{call}");
+    assert!(client.contains("is nested but not declared"));
 }
 
 #[test]
@@ -223,9 +284,16 @@ mod tests {
                     "items": [{ "price": "p_1", "quantity": 2 }, { "price": "12" }] }),
             json!({ "currency": "usd", "trial_end": "now", "metadata": "", "items": [] }),
             json!({ "currency": "usd", "metadata": {} }),
+            json!({ "currency": "usd", "seats": 3, "pay": { "iban": 5 } }),
         ] {
             client.create_order(serde_json::from_value(order.clone()).unwrap()).await.unwrap();
             assert_eq!(received.recv().await.unwrap(), order);
+        }
+
+        for key in ["", "a[b]"] {
+            let order = json!({ "currency": "usd", "metadata": { key: "x" } });
+            let error = client.create_order(serde_json::from_value(order).unwrap()).await;
+            assert!(error.is_err(), "`{key}` cannot be sent as a bracketed key");
         }
 
         let lines = json!([{ "price": "p_1", "quantity": 3 }]);
@@ -265,6 +333,7 @@ mod tests {
             (form("currency=usd&items[0][price]=p&items[0][quantity]=0"), 422, "/body/items/0/quantity"),
             (form("currency=usd&items[0][quantity]=1"), 422, "/body/items/0/price"),
             (form("items[0][price]=p"), 422, "/body/currency"),
+            (form("currency=usd&seats=3000000000"), 422, "/body"),
             (form("currency=usd&SECRET[a]=1"), 422, "/body"),
             (form("currency=usd&items[0]=SECRET&items[0][price]=p"), 400, "/body"),
             (form("currency=usd&items[][price]=SECRET"), 400, "/body"),

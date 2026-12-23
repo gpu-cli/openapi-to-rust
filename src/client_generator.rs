@@ -698,36 +698,77 @@ impl CodeGenerator {
     /// operation sends one.
     fn generate_bracketed_pair_encoder(operations: &[&OperationInfo]) -> TokenStream {
         use crate::analysis::{QuerySerialization, RequestBodyContent};
-        let used = operations.iter().any(|op| {
+        let used_by_form = operations.iter().any(|op| {
             matches!(
                 &op.request_body,
                 Some(RequestBodyContent::FormUrlEncoded { deep_object_fields, .. })
                     if !deep_object_fields.is_empty()
-            ) || op.parameters.iter().any(|parameter| {
+            )
+        });
+        let used_by_query = operations.iter().any(|op| {
+            op.parameters.iter().any(|parameter| {
                 parameter.query_serialization == Some(QuerySerialization::DeepObjectValue)
             })
         });
-        if !used {
+        if !used_by_form && !used_by_query {
             return TokenStream::new();
         }
+        let form_helper = used_by_form.then(|| {
+            quote! {
+                fn __bracketed_form<T: serde::Serialize>(
+                    request: &T,
+                    deep_object_fields: &[&str],
+                ) -> Result<Vec<(String, String)>, HttpError> {
+                    let form = __bracketed_source(request)?;
+                    let fields = form.as_object().ok_or_else(|| {
+                        HttpError::serialization_error("a form body must be an object")
+                    })?;
+                    let mut pairs = Vec::new();
+                    for (name, value) in fields {
+                        let is_nested = value.is_array() || value.is_object();
+                        if is_nested && !deep_object_fields.contains(&name.as_str()) {
+                            return Err(HttpError::serialization_error(format!(
+                                "form field `{name}` is nested but not declared `style: deepObject`"
+                            )));
+                        }
+                        __push_bracketed_pairs(name.clone(), value, &mut pairs)?;
+                    }
+                    Ok(pairs)
+                }
+            }
+        });
         quote! {
+            #form_helper
+
+            // Going through text keeps an `f32` such as 0.1 from widening.
+            fn __bracketed_source<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, HttpError> {
+                serde_json::to_vec(value)
+                    .and_then(|json| serde_json::from_slice(&json))
+                    .map_err(HttpError::serialization_error)
+            }
+
             // Sends nested values as bracketed keys: `items[0][price]=p_1`.
             // Unset fields are skipped, and `key[]=` marks an empty container.
             fn __push_bracketed_pairs(
                 key: String,
                 value: &serde_json::Value,
                 pairs: &mut Vec<(String, String)>,
-            ) {
+            ) -> Result<(), HttpError> {
                 let start = pairs.len();
                 match value {
-                    serde_json::Value::Null => return,
+                    serde_json::Value::Null => {}
                     serde_json::Value::String(text) => pairs.push((key, text.clone())),
                     serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
                         pairs.push((key, value.to_string()));
                     }
                     serde_json::Value::Array(items) => {
                         for (index, item) in items.iter().enumerate() {
-                            __push_bracketed_pairs(format!("{key}[{index}]"), item, pairs);
+                            if item.is_null() {
+                                return Err(HttpError::serialization_error(format!(
+                                    "`{key}` holds a null item, which bracketed keys cannot express"
+                                )));
+                            }
+                            __push_bracketed_pairs(format!("{key}[{index}]"), item, pairs)?;
                         }
                         if pairs.len() == start {
                             pairs.push((format!("{key}[]"), String::new()));
@@ -735,13 +776,19 @@ impl CodeGenerator {
                     }
                     serde_json::Value::Object(fields) => {
                         for (name, field) in fields {
-                            __push_bracketed_pairs(format!("{key}[{name}]"), field, pairs);
+                            if name.is_empty() || name.contains(['[', ']']) {
+                                return Err(HttpError::serialization_error(format!(
+                                    "`{key}` has a key that is empty or contains a bracket"
+                                )));
+                            }
+                            __push_bracketed_pairs(format!("{key}[{name}]"), field, pairs)?;
                         }
                         if pairs.len() == start {
                             pairs.push((format!("{key}[]"), String::new()));
                         }
                     }
                 }
+                Ok(())
             }
         }
     }
@@ -2930,9 +2977,8 @@ impl CodeGenerator {
                 ) => {
                     let apply = if matches!(serialization, QuerySerialization::DeepObjectValue) {
                         quote! {
-                            let value = serde_json::to_value(&v)
-                                .map_err(HttpError::serialization_error)?;
-                            __push_bracketed_pairs(#param_key.to_string(), &value, &mut query_params);
+                            let value = __bracketed_source(&v)?;
+                            __push_bracketed_pairs(#param_key.to_string(), &value, &mut query_params)?;
                         }
                     } else {
                         quote! {
@@ -3849,12 +3895,7 @@ impl CodeGenerator {
             } if !deep_object_fields.is_empty() => (
                 quote! { request },
                 quote! {
-                    let form = serde_json::to_value(&request)
-                        .map_err(HttpError::serialization_error)?;
-                    let mut form_pairs: Vec<(String, String)> = Vec::new();
-                    for (name, value) in form.as_object().into_iter().flatten() {
-                        __push_bracketed_pairs(name.clone(), value, &mut form_pairs);
-                    }
+                    let form_pairs = __bracketed_form(&request, &[#(#deep_object_fields),*])?;
                     req = req
                         .body(serde_urlencoded::to_string(&form_pairs).map_err(HttpError::serialization_error)?)
                         .header("content-type", #media_type);

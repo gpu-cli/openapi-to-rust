@@ -125,6 +125,25 @@ fn unions_pick_the_first_branch_that_fits() {
 }
 
 #[test]
+fn unions_prefer_the_branch_that_names_every_key() {
+    let schema = || {
+        object(json!({ "pay": { "anyOf": [
+            object(json!({ "card": { "type": "string" } })),
+            object(json!({ "iban": { "type": "integer" } }))
+        ] } }))
+    };
+    assert_eq!(
+        decode("pay[iban]=5", schema()),
+        Ok(json!({ "pay": { "iban": 5 } }))
+    );
+    // No branch names `other`, so the first open one takes it.
+    assert_eq!(
+        decode("pay[other]=5", schema()),
+        Ok(json!({ "pay": { "other": "5" } }))
+    );
+}
+
+#[test]
 fn references_and_all_of_contribute_property_types() {
     let document = json!({ "definitions": {
         "Base": object(json!({ "id": { "type": "integer" } }))
@@ -180,6 +199,19 @@ fn hostile_nesting_is_bounded() {
     let cycle = json!({ "definitions": { "A": { "anyOf": [{ "$ref": "#/definitions/A" }] } } });
     assert_eq!(
         decode_in("a=1", &cycle, &json!({ "$ref": "#/definitions/A" })),
+        Err(())
+    );
+
+    // Retrying one long value costs its length each time, not one step.
+    let node = json!({ "type": "object", "required": ["missing"], "properties": {
+        "a": { "anyOf": [
+            { "$ref": "#/definitions/N" }, { "$ref": "#/definitions/N" }, { "type": "string" }
+        ] }
+    } });
+    let document = json!({ "definitions": { "N": node } });
+    let query = format!("a{}={}", "[a]".repeat(9), "x".repeat(200_000));
+    assert_eq!(
+        decode_in(&query, &document, &json!({ "$ref": "#/definitions/N" })),
         Err(())
     );
 

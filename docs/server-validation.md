@@ -147,9 +147,17 @@ Generated clients send indexed keys. Gaps between indices are closed up.
 
 Form text carries no types, so the schema decides them: `quantity=2` becomes a
 number for `type: integer` and stays a string for `type: string`. For `anyOf` and
-`oneOf`, the first branch that fits the text wins. The decoded value is then
+`oneOf`, the first branch that fits and names every key sent wins, then the first
+that merely allows them. Only `type`, `enum`, `const` and `required` decide
+whether a branch fits: limits such as `maximum`, and `patternProperties`, do not. The decoded value is then
 validated like a JSON body, so locations read `/body/items/0/quantity`.
+
+Some values have no bracketed form. Generated clients return an error for a null
+array item, and for a map key that is empty or contains a bracket. Where the
+schema gives no type, every scalar arrives as a string and an array as an object
+with numeric keys. Error locations can include map keys that the caller sent.
 
 Conflicting or ambiguous keys, such as `a=1&a[b]=2` or `items[][price]=p_1`, are
 rejected with `400`, as are keys nested more than 32 levels deep. Nested query
-objects and unions require `server.validation.enabled = true`.
+objects and unions require `server.validation.enabled = true`. Generation refuses
+nested parameters and form fields whose own names contain brackets.
