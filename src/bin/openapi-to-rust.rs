@@ -111,6 +111,12 @@ enum Commands {
         /// Path to configuration file (openapi-to-rust.toml)
         #[arg(short, long, default_value = "openapi-to-rust.toml")]
         config: PathBuf,
+        /// Suppress successful human-readable output.
+        #[arg(long, conflicts_with = "json")]
+        quiet: bool,
+        /// Emit one machine-readable JSON result on stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Server codegen commands (opt-in Axum scaffolding).
     Server {
@@ -183,7 +189,9 @@ fn main() {
     let cli = Cli::parse();
     let machine_readable_error = matches!(
         &cli.command,
-        Commands::Generate { json: true, .. } | Commands::Init { json: true, .. }
+        Commands::Generate { json: true, .. }
+            | Commands::Init { json: true, .. }
+            | Commands::Validate { json: true, .. }
     );
     if let Err(e) = run(cli) {
         let message = error_chain(e.as_ref());
@@ -203,15 +211,33 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        Commands::Validate { config } => {
-            println!("📖 Validating configuration from: {}", config.display());
+        Commands::Validate {
+            config,
+            quiet,
+            json,
+        } => {
+            if !quiet && !json {
+                println!("📖 Validating configuration from: {}", config.display());
+            }
 
             // Load and validate configuration from TOML
             match ConfigFile::load(&config) {
                 Ok(_config_file) => {
-                    println!("✅ Configuration is valid!");
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "status": "valid",
+                                "config": config.display().to_string(),
+                            }))?
+                        );
+                    } else if !quiet {
+                        println!("✅ Configuration is valid!");
+                    }
                     Ok(())
                 }
+                // `main` renders the machine-readable error.
+                Err(e) if json => Err(e.into()),
                 Err(e) => {
                     eprintln!("❌ Configuration validation failed:");
                     eprintln!("{}", error_chain(&e));
@@ -563,6 +589,11 @@ fn run_generate(args: GenerateArgs) -> Result<(), Box<dyn std::error::Error>> {
                 "Dependency fragment: {}/REQUIRED_DEPS.toml",
                 summary.output_dir
             );
+            eprintln!("Or add the dependencies from your crate's directory:");
+            for command in openapi_to_rust::type_mapping::cargo_add_commands(&result.required_deps)
+            {
+                eprintln!("  {command}");
+            }
         }
         if status == "generated"
             && !generator.config().registry_only

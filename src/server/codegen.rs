@@ -474,7 +474,41 @@ impl<'a> ServerCodegen<'a> {
                 return quote! { super::super::types::#ident };
             }
         }
-        parse_type(ty)
+        self.qualify_shadowed_models(parse_type(ty))
+    }
+
+    /// Refer to a model by path when a server module defines or imports its name.
+    /// Models arrive through a glob import, which a local item silently shadows.
+    fn qualify_shadowed_models(&self, tokens: TokenStream) -> TokenStream {
+        use proc_macro2::{Group, TokenTree};
+
+        let mut qualified = TokenStream::new();
+        let mut in_path = false;
+        for token in tokens {
+            match token {
+                TokenTree::Ident(ident)
+                    if !in_path
+                        && SERVER_MODULE_TYPES.iter().any(|name| ident == name)
+                        && self
+                            .analysis
+                            .schemas
+                            .keys()
+                            .any(|name| ident == rust_type_name(name)) =>
+                {
+                    qualified.extend(quote! { super::super::types::#ident });
+                }
+                TokenTree::Group(group) => {
+                    let inner = self.qualify_shadowed_models(group.stream());
+                    in_path = false;
+                    qualified.extend([TokenTree::Group(Group::new(group.delimiter(), inner))]);
+                }
+                token => {
+                    in_path = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == ':');
+                    qualified.extend([token]);
+                }
+            }
+        }
+        qualified
     }
 
     /// Resolve selectors and emit `server/{mod,api,errors}.rs`.
@@ -649,7 +683,9 @@ impl<'a> ServerCodegen<'a> {
     }
 
     fn query_parameter_type(&self, parameter: &ParameterInfo) -> TokenStream {
-        CodeGenerator::new(self.config.clone()).get_param_owned_rust_type(parameter)
+        self.qualify_shadowed_models(
+            CodeGenerator::new(self.config.clone()).get_param_owned_rust_type(parameter),
+        )
     }
 
     fn parameter_schema_is_scalar(&self, schema: &serde_json::Value) -> bool {
@@ -2584,7 +2620,7 @@ impl<'a> ServerCodegen<'a> {
         let summary_doc = op
             .summary
             .as_deref()
-            .map(|s| format!(" {s}"))
+            .map(|s| format!(" {}", crate::doc_text::doc_safe(s)))
             .unwrap_or_default();
         let route_doc = format!(" `{} {}`", op.method, op.path);
 
@@ -3781,7 +3817,7 @@ fn response_headers_plan(
             .map(str::trim)
             .filter(|description| !description.is_empty())
             .map(|description| {
-                description
+                crate::doc_text::doc_safe(description)
                     .lines()
                     .map(|line| format!(" {line}"))
                     .chain([String::new()])
@@ -4240,6 +4276,17 @@ fn status_token(status: &str) -> TokenStream {
         }
     }
 }
+
+/// Type names the generated server modules define or import explicitly.
+const SERVER_MODULE_TYPES: [&str; 7] = [
+    "InvalidParameter",
+    "IntoResponse",
+    "Json",
+    "ProblemDetails",
+    "RequestValidationRejection",
+    "ServerEventStream",
+    "StatusCode",
+];
 
 fn parse_type(ty: &str) -> TokenStream {
     syn::parse_str::<syn::Type>(ty)

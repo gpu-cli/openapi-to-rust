@@ -326,6 +326,7 @@ fn demonstrate_rust_api(
         builders: openapi_to_rust::config::BuildersSection::default(),
         non_exhaustive_models: false,
         non_exhaustive_enums: false,
+        union_from_impls: false,
         server: None,
         client: None,
     };

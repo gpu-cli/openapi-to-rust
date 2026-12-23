@@ -179,6 +179,8 @@ pub struct GeneratorConfig {
     pub non_exhaustive_models: bool,
     /// Mark generated string and union model enums as non-exhaustive.
     pub non_exhaustive_enums: bool,
+    /// Generate `From` implementations for unambiguous union variants.
+    pub union_from_impls: bool,
     /// Additional derives for models and HTTP parameter enums.
     pub derives: crate::derives::DerivesConfig,
     /// Opt-in server codegen scope. `None` ⇒ emit no server code.
@@ -219,6 +221,7 @@ impl Default for GeneratorConfig {
             builders: crate::config::BuildersSection::default(),
             non_exhaustive_models: false,
             non_exhaustive_enums: false,
+            union_from_impls: false,
             derives: crate::derives::DerivesConfig::default(),
             server: None,
             client: None,
@@ -1385,6 +1388,23 @@ impl CodeGenerator {
                 .apply(&mut syntax_tree, &self.model_derive_targets(analysis))?;
         }
 
+        if self.config.union_from_impls {
+            use crate::analysis::SchemaType;
+            let names = |tagged_only: bool| {
+                analysis
+                    .schemas
+                    .values()
+                    .filter(|schema| match &schema.schema_type {
+                        SchemaType::DiscriminatedUnion { .. } => true,
+                        SchemaType::Union { .. } => !tagged_only,
+                        _ => false,
+                    })
+                    .map(|schema| self.to_rust_type_name(&schema.name))
+                    .collect()
+            };
+            crate::union_from::add_union_from_impls(&mut syntax_tree, &names(false), &names(true));
+        }
+
         if let Some(bindings) = bindings {
             bindings.collect("types", &syntax_tree);
             for (name, variants) in enum_wire_names.into_inner() {
@@ -2250,6 +2270,7 @@ impl CodeGenerator {
                     let target_type = format_ident!("{}", self.to_rust_type_name(target));
 
                     let doc_comment = if let Some(desc) = &schema.description {
+                        let desc = crate::doc_text::doc_safe(desc);
                         quote! { #[doc = #desc] }
                     } else {
                         TokenStream::new()
@@ -2271,7 +2292,7 @@ impl CodeGenerator {
                 let tuple_type = self.generate_tuple_type(element_types, analysis);
                 let type_name = format_ident!("{}", self.to_rust_type_name(&schema.name));
                 let doc_comment = if let Some(description) = &schema.description {
-                    let sanitized = self.sanitize_doc_comment(description);
+                    let sanitized = crate::doc_text::doc_safe(description);
                     quote! { #[doc = #sanitized] }
                 } else {
                     TokenStream::new()
@@ -2289,6 +2310,7 @@ impl CodeGenerator {
                 let inner_type = self.generate_array_item_type(item_type, analysis);
 
                 let doc_comment = if let Some(desc) = &schema.description {
+                    let desc = crate::doc_text::doc_safe(desc);
                     quote! { #[doc = #desc] }
                 } else {
                     TokenStream::new()
@@ -2324,7 +2346,7 @@ impl CodeGenerator {
         let base_type = parse_rust_type(rust_type)?;
 
         let doc_comment = if let Some(desc) = &schema.description {
-            let sanitized_desc = self.sanitize_doc_comment(desc);
+            let sanitized_desc = crate::doc_text::doc_safe(desc);
             quote! { #[doc = #sanitized_desc] }
         } else {
             TokenStream::new()
@@ -2392,6 +2414,7 @@ impl CodeGenerator {
         let enum_name = format_ident!("{}", self.to_rust_type_name(&schema.name));
 
         let doc_comment = if let Some(desc) = &schema.description {
+            let desc = crate::doc_text::doc_safe(desc);
             quote! { #[doc = #desc] }
         } else {
             TokenStream::new()
@@ -2426,7 +2449,7 @@ impl CodeGenerator {
         let known_variants = variant_names.iter().enumerate().map(|(i, variant_ident)| {
             let doc = descriptions_override
                 .map(|d| {
-                    let s = self.sanitize_doc_comment(&d[i]);
+                    let s = crate::doc_text::doc_safe(&d[i]);
                     quote! { #[doc = #s] }
                 })
                 .unwrap_or_default();
@@ -2550,7 +2573,7 @@ impl CodeGenerator {
                     let doc = description
                         .as_ref()
                         .map(|d| {
-                            let s = self.sanitize_doc_comment(d);
+                            let s = crate::doc_text::doc_safe(d);
                             quote! { #[doc = #s] }
                         })
                         .unwrap_or_default();
@@ -2586,6 +2609,7 @@ impl CodeGenerator {
         };
 
         let doc_comment = if let Some(desc) = &schema.description {
+            let desc = crate::doc_text::doc_safe(desc);
             quote! { #[doc = #desc] }
         } else {
             TokenStream::new()
@@ -2711,7 +2735,7 @@ impl CodeGenerator {
                 let specta_attrs = self.generate_specta_field_attrs(field_name);
 
                 let doc_comment = if let Some(desc) = &property.description {
-                    let sanitized_desc = self.sanitize_doc_comment(desc);
+                    let sanitized_desc = crate::doc_text::doc_safe(desc);
                     quote! { #[doc = #sanitized_desc] }
                 } else {
                     TokenStream::new()
@@ -2779,6 +2803,7 @@ impl CodeGenerator {
         }
 
         let doc_comment = if let Some(desc) = &schema.description {
+            let desc = crate::doc_text::doc_safe(desc);
             quote! { #[doc = #desc] }
         } else {
             TokenStream::new()
@@ -3699,6 +3724,7 @@ impl CodeGenerator {
         };
 
         let doc_comment = if let Some(desc) = &schema.description {
+            let desc = crate::doc_text::doc_safe(desc);
             quote! { #[doc = #desc] }
         } else {
             TokenStream::new()
@@ -3983,6 +4009,7 @@ impl CodeGenerator {
             .collect::<Vec<_>>();
 
         let doc_comment = if let Some(desc) = &schema.description {
+            let desc = crate::doc_text::doc_safe(desc);
             quote! { #[doc = #desc] }
         } else {
             TokenStream::new()
@@ -4789,6 +4816,8 @@ impl CodeGenerator {
                     | "time::OffsetDateTime"
                     | "time::Date"
                     | "time::Time"
+                    | "jiff::Timestamp"
+                    | "jiff::civil::Date"
                     | "iso8601::Duration"
                     | "email_address::EmailAddress"
             ),
@@ -5033,43 +5062,6 @@ impl CodeGenerator {
         }
     }
 
-    fn sanitize_doc_comment(&self, desc: &str) -> String {
-        // Sanitize description to prevent doctest failures
-        let mut result = desc.to_string();
-
-        // Look for potential code examples that might be interpreted as doctests
-        // Common patterns that cause issues:
-        // - Lines that look like standalone expressions
-        // - JSON-like content
-        // - Template strings with {}
-
-        // If the description contains what looks like code, wrap it in a text block
-        if result.contains('\n')
-            && (result.contains('{')
-                || result.contains("```")
-                || result.contains("Human:")
-                || result.contains("Assistant:")
-                || result
-                    .lines()
-                    .any(|line| line.trim().starts_with('"') && line.trim().ends_with('"')))
-        {
-            // If it already has code blocks, add ignore annotation
-            if result.contains("```") {
-                result = result.replace("```", "```ignore");
-            } else {
-                // Wrap the entire description in an ignored code block if it looks like code
-                if result.lines().any(|line| {
-                    let trimmed = line.trim();
-                    trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() > 2
-                }) {
-                    result = format!("```ignore\n{result}\n```");
-                }
-            }
-        }
-
-        result
-    }
-
     pub(crate) fn to_rust_type_name(&self, s: &str) -> String {
         rust_type_name(s)
     }
@@ -5286,6 +5278,7 @@ impl CodeGenerator {
         });
 
         let doc_comment = if let Some(desc) = &schema.description {
+            let desc = crate::doc_text::doc_safe(desc);
             quote! { #[doc = #desc] }
         } else {
             TokenStream::new()
@@ -5546,8 +5539,8 @@ impl CodeGenerator {
             // pass over `bytes::Bytes` produces `BytesBytes(BytesBytes)`,
             // which then can't compile because no `BytesBytes` type exists.
             "bytes::Bytes" => return "Binary".to_string(),
-            "chrono::DateTime<chrono::Utc>" => return "DateTime".to_string(),
-            "chrono::NaiveDate" => return "Date".to_string(),
+            "chrono::DateTime<chrono::Utc>" | "jiff::Timestamp" => return "DateTime".to_string(),
+            "chrono::NaiveDate" | "jiff::civil::Date" => return "Date".to_string(),
             "chrono::NaiveTime" => return "Time".to_string(),
             "uuid::Uuid" => return "Uuid".to_string(),
             "url::Url" => return "Url".to_string(),

@@ -51,6 +51,7 @@ pub mod cli;
 pub mod client_generator;
 pub mod config;
 pub mod derives;
+pub(crate) mod doc_text;
 pub mod error;
 pub mod extensions;
 pub mod generator;
@@ -67,6 +68,7 @@ pub mod server;
 pub mod spec_source;
 pub mod streaming;
 pub mod type_mapping;
+mod union_from;
 
 /// Helpers for generator snapshot and scratch-crate tests.
 ///

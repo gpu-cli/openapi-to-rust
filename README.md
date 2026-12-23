@@ -86,8 +86,17 @@ cargo install --locked openapi-to-rust
 ```
 
 This compiles the CLI locally and requires a Rust toolchain. Prebuilt binaries
-are not currently published. If you use the generator as a Rust library instead,
-run `cargo add openapi-to-rust`.
+are not currently published.
+
+With Nix, build and run the CLI from source with the repository's flake, or pin
+it as an input:
+
+```bash
+nix run github:gpu-cli/openapi-to-rust -- generate openapi.yaml
+```
+
+If you use the generator as a Rust library instead, run
+`cargo add openapi-to-rust`.
 
 ## Try it in one command
 
@@ -100,13 +109,16 @@ openapi-to-rust generate openapi.yaml
 
 The async client is the default. Use `--types-only` to omit it, `--dry-run` to
 analyze without writing, or `--check` in CI to fail when committed output is
-stale. Remote fetches require HTTPS (except loopback development), reject URL
+stale. A successful run prints equivalent `cargo add` commands; use either those
+or the `REQUIRED_DEPS.toml` fragment. The generator never edits your
+`Cargo.toml`. Remote fetches require HTTPS (except loopback development), reject URL
 credentials and redirects, and enforce time and response-size limits.
 
 To keep a reusable config:
 
 ```bash
 openapi-to-rust init openapi.yaml
+openapi-to-rust validate            # --quiet or --json for scripts
 openapi-to-rust generate
 ```
 
@@ -142,6 +154,12 @@ max_retries = 3
 type = "Bearer"
 header_name = "Authorization"
 ```
+
+`timeout_seconds` limits each attempt of a call that buffers its response, from
+connecting to the last body byte. Streaming methods have no deadline, a client
+passed to `with_client` keeps its own settings, and wasm32 ignores the option.
+Multipart uploads are sent once even when retries are configured, because their
+bodies cannot be replayed.
 
 Then:
 
@@ -851,7 +869,28 @@ uri       = "string"        # default: "url"
 binary    = "string"        # default: "bytes"
 ```
 
+[chrono is no longer maintained](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
+It remains the default so existing generated APIs do not change. To use
+[jiff](https://docs.rs/jiff) instead:
+
+```toml
+[generator.types]
+date_time = "jiff"          # jiff::Timestamp
+date      = "jiff"          # jiff::civil::Date
+```
+
+`jiff::Timestamp` accepts any RFC 3339 offset and writes the same instant in UTC.
+
 The CLI also supports `--types-conservative`, which collapses every typed scalar to `String`/`i64`/etc. Use it when you want zero optional-crate dependencies.
+
+### `From` conversions for union variants
+
+Set `union_from_impls = true` in `[generator]` to build a union from its payload:
+`UserMessage { .. }.into()` rather than naming the enum and variant. A payload
+type that two variants share gets no implementation, and neither does the
+`Unknown` fallback of `extensible_unions`. Variants holding a `String` also accept
+`&str`. The setting is off by default. A later spec that adds a second variant
+with the same payload type removes the conversion.
 
 ### Extensible object models
 
@@ -1104,7 +1143,8 @@ prune_models = false                    # opt in to the same union model pruning
 "DateTime" = "chrono::DateTime<chrono::Utc>"
 
 [generator.types]
-date_time = "chrono"                     # chrono (default) | time | string
+date_time = "chrono"                     # chrono (default) | time | jiff | string
+date      = "chrono"                     # chrono (default) | time | jiff | string
 uri       = "url"                        # url     (default) | string
 binary    = "bytes"                      # bytes   (default) | vec_u8 | string
 uuid      = "uuid"                       # uuid    (default) | string

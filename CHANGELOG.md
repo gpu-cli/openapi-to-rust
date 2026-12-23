@@ -13,6 +13,13 @@ when correcting output that was wrong or incomplete on the wire.
 - Opt-in `generator.extensible_enums` preserves unknown strings in multi-value
   enums. Named overrides can keep individual enums closed or open singleton
   enums and const tags (#126).
+- `jiff` is a `[generator.types]` strategy for `date_time` and `date`. The
+  default stays `chrono` (#134).
+- Opt-in `generator.union_from_impls` generates `From` implementations for
+  union variants with an unambiguous payload type (#141).
+- `validate` accepts `--quiet` and `--json` (#30).
+- `generate` prints `cargo add` commands equivalent to `REQUIRED_DEPS.toml` (#31).
+- A Nix flake exposes the CLI and a development shell (#135).
 
 ### Fixed
 
@@ -25,6 +32,17 @@ when correcting output that was wrong or incomplete on the wire.
   malformed, oversized, and non-multipart requests with the documented
   `application/problem+json` profile. A part that exceeds the body limit is now
   `413`, not `400` (#129).
+- `http_client.timeout_seconds` now takes effect. It was parsed but ignored, so
+  **an existing setting starts limiting buffered calls after regeneration**.
+  Streaming methods and caller-supplied clients are exempt (#138).
+- Multipart requests work when retries are configured. They are sent once,
+  because their bodies cannot be replayed (#139).
+- Generated servers use the spec's model when its name matches a type the server
+  modules define or import, such as `ProblemDetails` or `StatusCode` (#140).
+- Request validation reports the constraint a nullable value broke, such as
+  `min_length`, instead of `any_of` (#142).
+- Descriptions containing indented or unlabelled code blocks no longer become
+  failing doctests, and labelled code blocks render correctly (#137).
 
 ## [0.26.0] - 2026-12-02
 
