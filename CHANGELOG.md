@@ -21,6 +21,10 @@ when correcting output that was wrong or incomplete on the wire.
   enums (#132).
 - Generated Axum responses answer `500` when a JSON body fails to serialize. The
   serializer's error text was previously sent with the declared status (#128).
+- With request validation enabled, generated Axum multipart handlers reject
+  malformed, oversized, and non-multipart requests with the documented
+  `application/problem+json` profile. A part that exceeds the body limit is now
+  `413`, not `400` (#129).
 
 ## [0.26.0] - 2026-12-02
 
