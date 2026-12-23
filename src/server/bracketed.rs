@@ -13,7 +13,7 @@ const MAX_DEPTH: usize = 32;
 const MAX_UNION_DEPTH: usize = 32;
 /// Nested unions can retry the same input once per branch at every level, so
 /// total work, including copied text, is capped in proportion to the request.
-const BASE_STEPS: usize = 65_536;
+const BASE_STEPS: usize = 262_144;
 const STEPS_PER_PAIR: usize = 64;
 const BYTES_PER_STEP: usize = 64;
 
@@ -198,8 +198,8 @@ impl<'a> Facets<'a> {
 struct Coerced {
     value: Value,
     matches: bool,
-    /// The value has a key that an object schema permits without naming it.
-    has_undeclared_key: bool,
+    /// Keys that object schemas permit without naming them.
+    undeclared_keys: usize,
 }
 
 struct Decoder<'a> {
@@ -269,24 +269,32 @@ impl<'a> Decoder<'a> {
             if facets.union_depth > MAX_UNION_DEPTH {
                 return Err(Malformed);
             }
-            // Open objects accept any key, so a branch that names every key
-            // sent is the better match even when it comes later.
-            let mut open_match = None;
+            // Open objects accept any key, so the best match is the branch that
+            // leaves the fewest keys unnamed, even when it comes later.
+            let mut best: Option<Coerced> = None;
             let mut closest = None;
             for branch in branches {
                 let mut facets = facets.clone();
                 self.expand(branch, &mut facets)?;
                 let coerced = self.coerce(node, facets)?;
-                match (coerced.matches, coerced.has_undeclared_key) {
-                    (true, false) => return Ok(coerced),
-                    (true, true) => open_match.get_or_insert(coerced),
-                    (false, _) => closest.get_or_insert(coerced),
-                };
+                if !coerced.matches {
+                    closest.get_or_insert(coerced);
+                    continue;
+                }
+                if coerced.undeclared_keys == 0 {
+                    return Ok(coerced);
+                }
+                if best
+                    .as_ref()
+                    .map_or(true, |best| coerced.undeclared_keys < best.undeclared_keys)
+                {
+                    best = Some(coerced);
+                }
             }
-            return Ok(open_match.or(closest).unwrap_or_else(|| Coerced {
+            return Ok(best.or(closest).unwrap_or_else(|| Coerced {
                 value: raw(node),
                 matches: false,
-                has_undeclared_key: false,
+                undeclared_keys: 0,
             }));
         }
         match node {
@@ -303,14 +311,14 @@ impl<'a> Decoder<'a> {
             return Ok(Coerced {
                 matches: facets.has_required(&Map::new()),
                 value: Value::Object(Map::new()),
-                has_undeclared_key: false,
+                undeclared_keys: 0,
             });
         }
         if empty {
             return Ok(Coerced {
                 value: Value::Array(Vec::new()),
                 matches: facets.is_array() || facets.is_unconstrained(),
-                has_undeclared_key: false,
+                undeclared_keys: 0,
             });
         }
         self.array(values.iter(), facets)
@@ -343,7 +351,7 @@ impl<'a> Decoder<'a> {
         facets: &Facets<'a>,
     ) -> Decoded<Coerced> {
         let mut matches = facets.is_array() || facets.is_unconstrained();
-        let mut has_undeclared_key = false;
+        let mut undeclared_keys = 0;
         let mut values = Vec::new();
         for (position, node) in nodes.enumerate() {
             let mut item = Facets::default();
@@ -359,13 +367,13 @@ impl<'a> Decoder<'a> {
             }
             let coerced = self.coerce(node, item)?;
             matches &= coerced.matches;
-            has_undeclared_key |= coerced.has_undeclared_key;
+            undeclared_keys += coerced.undeclared_keys;
             values.push(coerced.value);
         }
         Ok(Coerced {
             value: Value::Array(values),
             matches,
-            has_undeclared_key,
+            undeclared_keys,
         })
     }
 
@@ -375,7 +383,7 @@ impl<'a> Decoder<'a> {
         facets: &Facets<'a>,
     ) -> Decoded<Coerced> {
         let mut matches = facets.is_object() || facets.is_unconstrained();
-        let mut has_undeclared_key = false;
+        let mut undeclared_keys = 0;
         let mut object = Map::new();
         for (name, node) in children {
             self.spend(name.len())?;
@@ -395,14 +403,14 @@ impl<'a> Decoder<'a> {
             }
             let coerced = self.coerce(node, property)?;
             matches &= coerced.matches;
-            has_undeclared_key |= coerced.has_undeclared_key || !is_declared;
+            undeclared_keys += coerced.undeclared_keys + usize::from(!is_declared);
             object.insert(name.clone(), coerced.value);
         }
         matches &= facets.has_required(&object);
         Ok(Coerced {
             value: Value::Object(object),
             matches,
-            has_undeclared_key,
+            undeclared_keys,
         })
     }
 }
@@ -422,7 +430,7 @@ fn leaf(text: &str, facets: &Facets<'_>) -> Coerced {
             return Coerced {
                 value,
                 matches: true,
-                has_undeclared_key: false,
+                undeclared_keys: 0,
             };
         }
         closest.get_or_insert(value);
@@ -430,7 +438,7 @@ fn leaf(text: &str, facets: &Facets<'_>) -> Coerced {
     Coerced {
         value: closest.unwrap_or_else(|| Value::String(text.to_string())),
         matches: false,
-        has_undeclared_key: false,
+        undeclared_keys: 0,
     }
 }
 

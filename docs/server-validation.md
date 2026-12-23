@@ -147,10 +147,11 @@ Generated clients send indexed keys. Gaps between indices are closed up.
 
 Form text carries no types, so the schema decides them: `quantity=2` becomes a
 number for `type: integer` and stays a string for `type: string`. For `anyOf` and
-`oneOf`, the first branch that fits and names every key sent wins, then the first
-that merely allows them. Only `type`, `enum`, `const` and `required` decide
-whether a branch fits: limits such as `maximum`, and `patternProperties`, do not. The decoded value is then
-validated like a JSON body, so locations read `/body/items/0/quantity`.
+`oneOf`, the branch that fits and leaves the fewest keys unnamed wins, and the
+first of those on a tie. Only `type`, `enum`, `const` and `required` decide whether
+a branch fits: limits such as `maximum`, and `patternProperties`, do not. The
+decoded value is then validated like a JSON body, so locations read
+`/body/items/0/quantity`.
 
 Some values have no bracketed form. Generated clients return an error for a null
 array item, and for a map key that is empty or contains a bracket. Where the

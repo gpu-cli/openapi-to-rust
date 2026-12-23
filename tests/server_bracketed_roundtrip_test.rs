@@ -3,6 +3,7 @@
 
 use openapi_to_rust::config::{ServerSection, ServerValidationSection};
 use openapi_to_rust::server::codegen::ServerCodegen;
+use openapi_to_rust::type_mapping::FloatPrecision;
 use openapi_to_rust::{CodeGenerator, GeneratorConfig, SchemaAnalyzer};
 use serde_json::{Value, json};
 use std::process::Command;
@@ -374,4 +375,127 @@ mod tests {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// The bytes a client-only crate sends. A crate that also has the server gets
+/// different `serde_json` features through `jsonschema`, which can hide a
+/// number that lost its last digit.
+fn form_sent_by_client_only_crate(float_precision: FloatPrecision, name: &str) {
+    let temp = tempfile::TempDir::new().unwrap();
+    let spec = json!({
+        "openapi": "3.0.0",
+        "info": { "title": "numbers", "version": "1" },
+        "paths": { "/numbers": { "post": {
+            "operationId": "sendNumbers",
+            "requestBody": { "required": true, "content": {
+                "application/x-www-form-urlencoded": {
+                    "schema": { "type": "object", "properties": {
+                        "single": { "type": "number", "format": "float" },
+                        "wide": { "type": "number", "format": "double" },
+                        "tags": { "type": "array", "items": { "type": "string" } }
+                    } },
+                    "encoding": { "tags": deep() }
+                }
+            } },
+            "responses": { "204": { "description": "ok" } }
+        } } }
+    });
+    let mut config = GeneratorConfig {
+        output_dir: temp.path().join("src/generated"),
+        enable_async_client: true,
+        tracing_enabled: false,
+        ..Default::default()
+    };
+    config.types.float_precision = float_precision;
+    let mut analysis = SchemaAnalyzer::new(spec).unwrap().analyze().unwrap();
+    let generator = CodeGenerator::new(config);
+    let generated = generator.generate_all(&mut analysis).unwrap();
+    generator.write_files(&generated).unwrap();
+    std::fs::write(
+        temp.path().join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "generated-bracketed-{name}"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+futures-util = "0.3"
+reqwest = {{ version = "0.13", features = ["json", "multipart", "stream"] }}
+reqwest-middleware = {{ version = "0.5", features = ["multipart", "query"] }}
+serde = {{ version = "1", features = ["derive"] }}
+serde_json = "1"
+serde_urlencoded = "0.7"
+thiserror = "2"
+tokio = {{ version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }}
+url = "2"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        temp.path().join("src/lib.rs"),
+        r####"pub mod generated;
+
+#[cfg(test)]
+mod tests {
+    use super::generated::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn numbers_keep_every_digit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut text = String::new();
+            while !text.contains("tags%5B0%5D=a") {
+                let mut buffer = [0; 4096];
+                let read = stream.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "{text}");
+                text.push_str(std::str::from_utf8(&buffer[..read]).unwrap());
+            }
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+            text
+        });
+        let request = serde_json::from_str(r#"{"single":0.1,"tags":["a"]}"#).unwrap();
+        let mut request: SendNumbersRequest = request;
+        request.wide = Some(907.3038322028689);
+        let client = HttpClient::new().with_base_url(format!("http://{address}"));
+        client.send_numbers(request).await.unwrap();
+        let text = received.await.unwrap();
+        assert!(text.contains("single=0.1&"), "{text}");
+        assert!(text.contains("wide=907.3038322028689"), "{text}");
+    }
+}
+"####,
+    )
+    .unwrap();
+    let output = Command::new("cargo")
+        .args(["test", "--quiet"])
+        .current_dir(temp.path())
+        .env(
+            "CARGO_TARGET_DIR",
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("target/bracketed-{name}")),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "client-only numbers failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_client_only_crate_sends_exact_f64_values() {
+    form_sent_by_client_only_crate(FloatPrecision::default(), "f64-client");
+}
+
+#[test]
+fn a_client_only_crate_sends_exact_f32_values() {
+    form_sent_by_client_only_crate(FloatPrecision::F32, "f32-client");
 }

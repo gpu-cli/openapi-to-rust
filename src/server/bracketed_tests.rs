@@ -136,6 +136,16 @@ fn unions_prefer_the_branch_that_names_every_key() {
         decode("pay[iban]=5", schema()),
         Ok(json!({ "pay": { "iban": 5 } }))
     );
+    // Free-form `meta` keys are unnamed in both branches, so they decide nothing.
+    let meta = json!({ "type": "object" });
+    let schema_with_meta = object(json!({ "pay": { "anyOf": [
+        object(json!({ "meta": meta })),
+        object(json!({ "meta": meta, "iban": { "type": "integer" } }))
+    ] } }));
+    assert_eq!(
+        decode("pay[meta][a]=5&pay[iban]=5", schema_with_meta),
+        Ok(json!({ "pay": { "meta": { "a": "5" }, "iban": 5 } }))
+    );
     // No branch names `other`, so the first open one takes it.
     assert_eq!(
         decode("pay[other]=5", schema()),

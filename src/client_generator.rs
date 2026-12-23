@@ -696,7 +696,7 @@ impl CodeGenerator {
 
     /// Encoder for nested `style=deepObject` values, emitted only when an
     /// operation sends one.
-    fn generate_bracketed_pair_encoder(operations: &[&OperationInfo]) -> TokenStream {
+    fn generate_bracketed_pair_encoder(&self, operations: &[&OperationInfo]) -> TokenStream {
         use crate::analysis::{QuerySerialization, RequestBodyContent};
         let used_by_form = operations.iter().any(|op| {
             matches!(
@@ -719,7 +719,7 @@ impl CodeGenerator {
                     request: &T,
                     deep_object_fields: &[&str],
                 ) -> Result<Vec<(String, String)>, HttpError> {
-                    let form = __bracketed_source(request)?;
+                    let form = serde_json::to_value(request).map_err(HttpError::serialization_error)?;
                     let fields = form.as_object().ok_or_else(|| {
                         HttpError::serialization_error("a form body must be an object")
                     })?;
@@ -737,15 +737,26 @@ impl CodeGenerator {
                 }
             }
         });
+        // `serde_json::Value` widens an `f32`, so 0.1 would be sent as
+        // 0.10000000149011612. Narrow back the values that came from one.
+        let narrow_floats = (self.config().types.float_precision
+            == crate::type_mapping::FloatPrecision::F32)
+            .then(|| {
+                quote! {
+                    serde_json::Value::Number(number)
+                        if number.is_f64()
+                            && number.as_f64().is_some_and(|wide| f64::from(wide as f32) == wide) =>
+                    {
+                        let narrow = number.as_f64().unwrap_or_default() as f32;
+                        pairs.push((
+                            key,
+                            serde_json::to_string(&narrow).map_err(HttpError::serialization_error)?,
+                        ));
+                    }
+                }
+            });
         quote! {
             #form_helper
-
-            // Going through text keeps an `f32` such as 0.1 from widening.
-            fn __bracketed_source<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, HttpError> {
-                serde_json::to_vec(value)
-                    .and_then(|json| serde_json::from_slice(&json))
-                    .map_err(HttpError::serialization_error)
-            }
 
             // Sends nested values as bracketed keys: `items[0][price]=p_1`.
             // Unset fields are skipped, and `key[]=` marks an empty container.
@@ -758,6 +769,7 @@ impl CodeGenerator {
                 match value {
                     serde_json::Value::Null => {}
                     serde_json::Value::String(text) => pairs.push((key, text.clone())),
+                    #narrow_floats
                     serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
                         pairs.push((key, value.to_string()));
                     }
@@ -803,7 +815,7 @@ impl CodeGenerator {
     ) -> TokenStream {
         let param_enums = self.generate_param_enum_types(operations);
         let reserved_path_encoder = self.generate_reserved_path_encoder(operations);
-        let bracketed_pair_encoder = Self::generate_bracketed_pair_encoder(operations);
+        let bracketed_pair_encoder = self.generate_bracketed_pair_encoder(operations);
 
         let op_error_enums: Vec<TokenStream> = operations
             .iter()
@@ -2977,7 +2989,8 @@ impl CodeGenerator {
                 ) => {
                     let apply = if matches!(serialization, QuerySerialization::DeepObjectValue) {
                         quote! {
-                            let value = __bracketed_source(&v)?;
+                            let value = serde_json::to_value(&v)
+                                .map_err(HttpError::serialization_error)?;
                             __push_bracketed_pairs(#param_key.to_string(), &value, &mut query_params)?;
                         }
                     } else {
