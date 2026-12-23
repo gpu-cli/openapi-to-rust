@@ -38,7 +38,7 @@ fn check(name: &str, spec: Value, config: GeneratorConfig, dev_deps: &str, tests
     )
     .unwrap();
     let output = Command::new("cargo")
-        .args(["test", "--quiet"])
+        .args(["test", "--quiet", "--all-features"])
         .current_dir(temp.path())
         .env("CARGO_TARGET_DIR", temp.path().join("cargo-target"))
         .output()
@@ -129,6 +129,50 @@ fn jiff_strategy_round_trips_models_and_unions() {
     );
     assert!(generated.contains(r#"jiff = { version = "1", features = ["serde"] }"#));
     assert!(!generated.contains("chrono"));
+}
+
+/// specta's support for jiff 1.x comes with renamed features.
+#[test]
+fn jiff_strategy_compiles_with_specta() {
+    let spec = json!({
+        "openapi": "3.1.0", "info": { "title": "t", "version": "1" }, "paths": {},
+        "components": { "schemas": { "Event": {
+            "type": "object", "required": ["at", "day", "clock", "id", "link", "extra"],
+            "properties": {
+                "at": { "type": "string", "format": "date-time" },
+                "day": { "type": "string", "format": "date" },
+                "clock": { "type": "string", "format": "time" },
+                "id": { "type": "string", "format": "uuid" },
+                "link": { "type": "string", "format": "uri" },
+                "extra": {}
+            }
+        } } }
+    });
+    let config = GeneratorConfig {
+        enable_specta: true,
+        enable_async_client: false,
+        tracing_enabled: false,
+        types: TypeMappingConfig {
+            date_time: DateStrategy::Jiff,
+            date: DateStrategy::Chrono,
+            time: DateStrategy::Time,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let generated = check(
+        "jiff-specta",
+        spec,
+        config,
+        "",
+        r##"
+    #[test]
+    fn exports() {
+        fn assert_type<T: specta::Type>() {}
+        assert_type::<super::generated::types::Event>();
+    }"##,
+    );
+    assert!(generated.contains("2.0.0-rc.29"), "{generated}");
 }
 
 /// GH #137
@@ -223,6 +267,72 @@ fn responses_use_spec_models_whose_names_the_server_also_defines() {
             assert_eq!(response.status().as_u16(), status);
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             assert_eq!(bytes, body.as_bytes());
+        }
+    }"##,
+    );
+}
+
+/// GH #140: names derived from the operation and tag, not only fixed ones.
+#[test]
+fn models_may_share_names_with_traits_query_structs_and_parameter_enums() {
+    let model = json!({ "type": "object", "required": ["detail"],
+        "properties": { "detail": { "type": "string" } } });
+    let reference = |name: &str| json!({ "$ref": format!("#/components/schemas/{name}") });
+    let spec = json!({
+        "openapi": "3.0.3", "info": { "title": "t", "version": "1" },
+        "paths": { "/search": { "post": {
+            "operationId": "search", "tags": ["things"],
+            "parameters": [
+                { "name": "limit", "in": "query", "schema": { "type": "integer" } },
+                { "name": "kind", "in": "query", "required": true,
+                  "schema": { "type": "string", "enum": ["a", "b"] } }
+            ],
+            "requestBody": { "required": true, "content": { "application/json": {
+                "schema": reference("SearchQuery") } } },
+            "responses": {
+                "200": { "description": "ok", "content": { "application/json": {
+                    "schema": reference("ThingsApi") } } },
+                "404": { "description": "no", "content": { "application/json": {
+                    "schema": reference("SearchKind") } } }
+            }
+        } } },
+        "components": { "schemas": {
+            "SearchQuery": model, "ThingsApi": model, "SearchKind": model
+        } }
+    });
+    check(
+        "derived-names",
+        spec,
+        server("search"),
+        SERVER_DEV_DEPS,
+        r##"
+    use super::generated::{server::{api, router::things_api_router, SearchResponse}, types};
+    use axum::http::{Request, header::CONTENT_TYPE};
+    use tower::ServiceExt;
+
+    #[derive(Clone)]
+    struct Api;
+    #[async_trait::async_trait]
+    impl api::ThingsApi for Api {
+        async fn search(
+            &self, limit: Option<i64>, kind: api::SearchKind, body: types::SearchQuery,
+        ) -> SearchResponse {
+            assert_eq!(limit, Some(3));
+            match kind {
+                api::SearchKind::A => SearchResponse::Ok(types::ThingsApi { detail: body.detail }),
+                _ => SearchResponse::NotFound(types::SearchKind { detail: body.detail }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_name_keeps_its_own_meaning() {
+        for (kind, status) in [("a", 200), ("b", 404)] {
+            let request = Request::post(format!("/search?limit=3&kind={kind}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"detail":"x"}"#)).unwrap();
+            let response = things_api_router(Api).oneshot(request).await.unwrap();
+            assert_eq!(response.status().as_u16(), status);
         }
     }"##,
     );

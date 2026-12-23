@@ -325,6 +325,8 @@ pub struct ServerCodegen<'a> {
     analysis: &'a SchemaAnalysis,
     server: &'a ServerSection,
     source_provenance: Option<String>,
+    /// Model names that a server module also defines or imports.
+    shadowed_models: std::collections::BTreeSet<String>,
 }
 
 impl<'a> ServerCodegen<'a> {
@@ -439,6 +441,7 @@ impl<'a> ServerCodegen<'a> {
             analysis,
             server,
             source_provenance: None,
+            shadowed_models: shadowed_models(analysis),
         }
     }
 
@@ -487,13 +490,7 @@ impl<'a> ServerCodegen<'a> {
         for token in tokens {
             match token {
                 TokenTree::Ident(ident)
-                    if !in_path
-                        && SERVER_MODULE_TYPES.iter().any(|name| ident == name)
-                        && self
-                            .analysis
-                            .schemas
-                            .keys()
-                            .any(|name| ident == rust_type_name(name)) =>
+                    if !in_path && self.shadowed_models.contains(&ident.to_string()) =>
                 {
                     qualified.extend(quote! { super::super::types::#ident });
                 }
@@ -683,9 +680,12 @@ impl<'a> ServerCodegen<'a> {
     }
 
     fn query_parameter_type(&self, parameter: &ParameterInfo) -> TokenStream {
-        self.qualify_shadowed_models(
-            CodeGenerator::new(self.config.clone()).get_param_owned_rust_type(parameter),
-        )
+        let ty = CodeGenerator::new(self.config.clone()).get_param_owned_rust_type(parameter);
+        if parameter.enum_values.is_some() {
+            // An inline enum lives in api.rs, not among the models.
+            return ty;
+        }
+        self.qualify_shadowed_models(ty)
     }
 
     fn parameter_schema_is_scalar(&self, schema: &serde_json::Value) -> bool {
@@ -1284,6 +1284,24 @@ impl<'a> ServerCodegen<'a> {
             .flatten()
             .filter_map(|op| self.emit_query_struct(op))
             .collect();
+        // `api` and `types` are both glob-imported, so a name they share is
+        // ambiguous here unless the server's own item is imported explicitly.
+        let mut api_names: std::collections::BTreeSet<String> = groups
+            .keys()
+            .map(|tag| trait_ident_for_tag(tag).to_string())
+            .collect();
+        api_names.extend(
+            groups
+                .values()
+                .flatten()
+                .flat_map(|op| &op.parameters)
+                .filter(|parameter| parameter.enum_values.is_some())
+                .map(|parameter| parameter.rust_type.clone()),
+        );
+        let api_imports = api_names
+            .intersection(&self.shadowed_models)
+            .map(|name| format_ident!("{}", name))
+            .map(|name| quote! { use super::api::#name; });
         let has_query_parameters = groups.values().flatten().any(|operation| {
             operation
                 .parameters
@@ -1398,6 +1416,7 @@ impl<'a> ServerCodegen<'a> {
             #provenance_attribute
 
             use super::api::*;
+            #(#api_imports)*
             use super::errors::*;
             // Pull schemas directly from the types module (always a
             // sibling of mod.rs). Doesn't rely on the parent module
@@ -4277,7 +4296,30 @@ fn status_token(status: &str) -> TokenStream {
     }
 }
 
-/// Type names the generated server modules define or import explicitly.
+/// Model names that also name a server module's own trait, query struct,
+/// parameter enum or fixed type.
+fn shadowed_models(analysis: &SchemaAnalysis) -> std::collections::BTreeSet<String> {
+    let mut server_names: std::collections::BTreeSet<String> =
+        SERVER_MODULE_TYPES.map(str::to_string).into();
+    for op in analysis.operations.values() {
+        server_names.insert(trait_ident_for_tag(&primary_tag(op)).to_string());
+        server_names.insert(format!("{}Query", op.operation_id.to_pascal_case()));
+        server_names.extend(
+            op.parameters
+                .iter()
+                .filter(|parameter| parameter.enum_values.is_some())
+                .map(|parameter| parameter.rust_type.clone()),
+        );
+    }
+    analysis
+        .schemas
+        .keys()
+        .map(|name| rust_type_name(name))
+        .filter(|name| server_names.contains(name))
+        .collect()
+}
+
+/// Type names every generated server defines or imports explicitly.
 const SERVER_MODULE_TYPES: [&str; 7] = [
     "InvalidParameter",
     "IntoResponse",

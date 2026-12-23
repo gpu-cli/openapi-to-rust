@@ -161,6 +161,13 @@ passed to `with_client` keeps its own settings, and wasm32 ignores the option.
 Multipart uploads are sent once even when retries are configured, because their
 bodies cannot be replayed.
 
+With retries configured, a call that times out is sent again, including `POST`,
+even though the server may have already acted on it. Connection errors and 5xx
+responses are retried the same way. The total wait can reach
+`(max_retries + 1) * timeout_seconds` plus backoff. If repeating a call is not
+safe, use idempotency keys, leave `[http_client.retry]` out, or choose a timeout
+longer than the slowest call.
+
 Then:
 
 ```bash
@@ -880,6 +887,10 @@ date      = "jiff"          # jiff::civil::Date
 ```
 
 `jiff::Timestamp` accepts any RFC 3339 offset and writes the same instant in UTC.
+It rejects instants after `9999-12-30T22:00:00.999999999Z`, including the
+`9999-12-31T23:59:59Z` some APIs use for "never", and more than nine fractional
+digits. With `enable_specta`, jiff output needs `specta` 2.0.0-rc.29, which
+requires Rust 1.95.
 
 The CLI also supports `--types-conservative`, which collapses every typed scalar to `String`/`i64`/etc. Use it when you want zero optional-crate dependencies.
 

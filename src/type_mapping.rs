@@ -505,25 +505,30 @@ pub fn collect_generated_dep_requirements<'a>(
         dependencies.push(DepRequirement::new("mime", "0.3"));
     }
     if enable_specta {
+        // specta supports jiff 1.x only from rc.29, which also renamed its
+        // features. Other output keeps the older floor and its lower MSRV.
+        let uses_jiff = uses("jiff::");
+        let version = if uses_jiff {
+            "2.0.0-rc.29"
+        } else {
+            "2.0.0-rc.25"
+        };
         let mut features = vec!["derive"];
-        for (needle, feature) in [
-            ("bytes::", "bytes"),
-            ("chrono::", "chrono"),
-            ("jiff::", "jiff"),
-            ("(serde_json::Value),", "serde_json"),
-            ("time::OffsetDateTime", "time"),
-            ("url::Url", "url"),
-            ("uuid::", "uuid"),
+        for (used, feature, rc29_feature) in [
+            (uses("bytes::"), "bytes", "bytes1"),
+            (uses("chrono::"), "chrono", "chrono04"),
+            (uses_jiff, "jiff", "jiff1"),
+            (uses("serde_json::Value"), "serde_json", "serde_json1"),
+            (uses("time::OffsetDateTime") || uses_time, "time", "time03"),
+            (uses("url::Url"), "url", "url2"),
+            (uses("uuid::"), "uuid", "uuid1"),
         ] {
-            if uses(needle) {
-                features.push(feature);
+            if used {
+                features.push(if uses_jiff { rc29_feature } else { feature });
             }
         }
-        if uses_time {
-            features.push("time");
-        }
         dependencies.push(
-            DepRequirement::new("specta", "2.0.0-rc.25")
+            DepRequirement::new("specta", version)
                 .with_features(&features)
                 .optional(),
         );

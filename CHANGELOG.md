@@ -34,15 +34,20 @@ when correcting output that was wrong or incomplete on the wire.
   `413`, not `400` (#129).
 - `http_client.timeout_seconds` now takes effect. It was parsed but ignored, so
   **an existing setting starts limiting buffered calls after regeneration**.
-  Streaming methods and caller-supplied clients are exempt (#138).
+  Streaming methods and caller-supplied clients are exempt (#138). When retries
+  are also configured, a timed-out call is sent again, **including `POST`**; see
+  the README before regenerating.
 - Multipart requests work when retries are configured. They are sent once,
   because their bodies cannot be replayed (#139).
 - Generated servers use the spec's model when its name matches a type the server
-  modules define or import, such as `ProblemDetails` or `StatusCode` (#140).
+  modules define or import, such as `ProblemDetails`, `StatusCode`, or an
+  operation's own `SearchQuery` (#140).
 - Request validation reports the constraint a nullable value broke, such as
   `min_length`, instead of `any_of` (#142).
 - Descriptions containing indented or unlabelled code blocks no longer become
   failing doctests, and labelled code blocks render correctly (#137).
+- `REQUIRED_DEPS.toml` enables specta's `serde_json` feature for struct fields
+  that hold free-form JSON.
 
 ### Security
 

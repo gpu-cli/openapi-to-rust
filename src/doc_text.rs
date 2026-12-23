@@ -89,6 +89,7 @@ fn doctest_blocks(text: &str) -> Vec<DoctestBlock> {
 fn is_rust(info: &str) -> bool {
     let mut rust = false;
     let mut other_language = false;
+    let info = without_comments(info);
     for token in info
         .split([',', ' ', '\t'])
         .filter(|token| !token.is_empty())
@@ -96,7 +97,10 @@ fn is_rust(info: &str) -> bool {
         match token {
             "ignore" => return false,
             "rust" => rust = true,
-            "should_panic" | "no_run" | "test_harness" | "compile_fail" => {}
+            // Ahead of any other language, these make rustdoc assume Rust.
+            "should_panic" | "no_run" | "test_harness" | "compile_fail" => {
+                rust |= !other_language;
+            }
             _ if ["ignore-", "edition", "standalone", "{", "."]
                 .iter()
                 .any(|prefix| token.starts_with(prefix)) => {}
@@ -107,6 +111,24 @@ fn is_rust(info: &str) -> bool {
         }
     }
     rust || !other_language
+}
+
+/// Drop the `(...)` comments rustdoc allows in an info string.
+fn without_comments(info: &str) -> String {
+    let mut out = String::with_capacity(info.len());
+    let mut in_comment = false;
+    for c in info.chars() {
+        match c {
+            '(' => in_comment = true,
+            ')' if in_comment => {
+                in_comment = false;
+                out.push(' ');
+            }
+            _ if !in_comment => out.push(c),
+            _ => {}
+        }
+    }
+    out
 }
 
 fn relabel_fence(out: &mut String, range: Range<usize>, info: &str) {
@@ -149,7 +171,7 @@ fn fence_indented(out: &mut String, content: Range<usize>) {
         .chars()
         .map(|c| if c == '>' || c == '\t' { c } else { ' ' })
         .collect();
-    let body_end = content.start + out[content.clone()].trim_end().len();
+    let body_end = content.start + out[content.clone()].trim_end_matches(['\r', '\n']).len();
     let fence = fence_for(&out[content.start..body_end]);
     out.insert_str(body_end, &format!("\n{prefix}{fence}"));
     out.insert_str(line_start + container, &format!("{fence}text\n{prefix}"));
@@ -190,6 +212,26 @@ mod tests {
             assert_safe("A:\n\n    x\n\n    y\n\nB"),
             "A:\n\n```text\n    x\n\n    y\n```\n\nB"
         );
+    }
+
+    #[test]
+    fn trailing_whitespace_does_not_break_the_closing_fence() {
+        for tail in ["\t", "\u{a0}", "  "] {
+            assert_eq!(
+                assert_safe(&format!("A:\n\n    x{tail}\n\nB")),
+                format!("A:\n\n```text\n    x{tail}\n```\n\nB")
+            );
+        }
+    }
+
+    #[test]
+    fn info_strings_rustdoc_still_reads_as_rust_are_relabelled() {
+        for info in ["(json)", "no_run,json", "compile_fail text"] {
+            assert_eq!(
+                assert_safe(&format!("```{info}\nx\n```")),
+                "```text\nx\n```"
+            );
+        }
     }
 
     #[test]
