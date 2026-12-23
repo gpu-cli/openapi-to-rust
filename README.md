@@ -878,7 +878,9 @@ and naming collisions may still change the Rust or wire API.
 
 Set `non_exhaustive_enums = true` in your existing `[generator]` section to
 mark generated string enums and `oneOf` and `anyOf` union enums with
-`#[non_exhaustive]`. Downstream crates must include a wildcard arm when
+`#[non_exhaustive]`. This includes the HTTP client's parameter enums and
+per-operation error enums, such as `ListTodosApiError`. Downstream crates must
+include a wildcard arm when
 matching these enums, so regeneration can add variants without breaking
 those matches. The setting is off by default. It controls Rust matching
 independently of `extensible_enums` and `extensible_unions`, which control

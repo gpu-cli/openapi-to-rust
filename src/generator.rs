@@ -2336,7 +2336,7 @@ impl CodeGenerator {
         })
     }
 
-    fn non_exhaustive_enum_attr(&self) -> Option<TokenStream> {
+    pub(crate) fn non_exhaustive_enum_attr(&self) -> Option<TokenStream> {
         self.config
             .non_exhaustive_enums
             .then(|| quote! { #[non_exhaustive] })

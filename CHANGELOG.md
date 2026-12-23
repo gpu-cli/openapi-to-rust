@@ -14,6 +14,12 @@ when correcting output that was wrong or incomplete on the wire.
   enums. Named overrides can keep individual enums closed or open singleton
   enums and const tags (#126).
 
+### Fixed
+
+- `generator.non_exhaustive_enums` now also marks HTTP client parameter enums
+  and per-operation error enums, which a newer spec can extend just like model
+  enums (#132).
+
 ## [0.26.0] - 2026-12-02
 
 ### Added
