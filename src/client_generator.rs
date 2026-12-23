@@ -719,7 +719,7 @@ impl CodeGenerator {
                     request: &T,
                     deep_object_fields: &[&str],
                 ) -> Result<Vec<(String, String)>, HttpError> {
-                    let form = serde_json::to_value(request).map_err(HttpError::serialization_error)?;
+                    let form = __bracketed_source(request)?;
                     let fields = form.as_object().ok_or_else(|| {
                         HttpError::serialization_error("a form body must be an object")
                     })?;
@@ -737,26 +737,61 @@ impl CodeGenerator {
                 }
             }
         });
-        // `serde_json::Value` widens an `f32`, so 0.1 would be sent as
-        // 0.10000000149011612. Narrow back the values that came from one.
-        let narrow_floats = (self.config().types.float_precision
-            == crate::type_mapping::FloatPrecision::F32)
-            .then(|| {
-                quote! {
-                    serde_json::Value::Number(number)
-                        if number.is_f64()
-                            && number.as_f64().is_some_and(|wide| f64::from(wide as f32) == wide) =>
-                    {
-                        let narrow = number.as_f64().unwrap_or_default() as f32;
-                        pairs.push((
-                            key,
-                            serde_json::to_string(&narrow).map_err(HttpError::serialization_error)?,
-                        ));
+        let source = if self.config().types.float_precision
+            == crate::type_mapping::FloatPrecision::F32
+        {
+            quote! {
+                fn __bracketed_source<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, HttpError> {
+                    let mut exact = serde_json::to_value(value).map_err(HttpError::serialization_error)?;
+                    let printed = serde_json::to_vec(value)
+                        .and_then(|json| serde_json::from_slice(&json))
+                        .map_err(HttpError::serialization_error)?;
+                    __restore_f32(&mut exact, &printed);
+                    Ok(exact)
+                }
+
+                // `serde_json::Value` widens an `f32`: 0.1 becomes
+                // 0.10000000149011612. JSON text prints an `f32` as 0.1, so a
+                // number that differs from its own text came from one. An `f64`
+                // can only differ by rounding in the last digit.
+                fn __restore_f32(exact: &mut serde_json::Value, printed: &serde_json::Value) {
+                    match (exact, printed) {
+                        (serde_json::Value::Array(exact), serde_json::Value::Array(printed)) => {
+                            for (exact, printed) in exact.iter_mut().zip(printed) {
+                                __restore_f32(exact, printed);
+                            }
+                        }
+                        (serde_json::Value::Object(exact), serde_json::Value::Object(printed)) => {
+                            for (name, exact) in exact.iter_mut() {
+                                if let Some(printed) = printed.get(name) {
+                                    __restore_f32(exact, printed);
+                                }
+                            }
+                        }
+                        (exact, printed) => {
+                            let (Some(wide), Some(text)) = (exact.as_f64(), printed.as_f64()) else {
+                                return;
+                            };
+                            if exact.is_f64() && (wide - text).abs() > wide.abs() * 1e-15 {
+                                if let Ok(narrow) = (wide as f32).to_string().parse::<f64>() {
+                                    *exact = serde_json::Value::from(narrow);
+                                }
+                            }
+                        }
                     }
                 }
-            });
+            }
+        } else {
+            quote! {
+                fn __bracketed_source<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, HttpError> {
+                    serde_json::to_value(value).map_err(HttpError::serialization_error)
+                }
+            }
+        };
         quote! {
             #form_helper
+
+            #source
 
             // Sends nested values as bracketed keys: `items[0][price]=p_1`.
             // Unset fields are skipped, and `key[]=` marks an empty container.
@@ -769,7 +804,6 @@ impl CodeGenerator {
                 match value {
                     serde_json::Value::Null => {}
                     serde_json::Value::String(text) => pairs.push((key, text.clone())),
-                    #narrow_floats
                     serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
                         pairs.push((key, value.to_string()));
                     }
@@ -2989,8 +3023,7 @@ impl CodeGenerator {
                 ) => {
                     let apply = if matches!(serialization, QuerySerialization::DeepObjectValue) {
                         quote! {
-                            let value = serde_json::to_value(&v)
-                                .map_err(HttpError::serialization_error)?;
+                            let value = __bracketed_source(&v)?;
                             __push_bracketed_pairs(#param_key.to_string(), &value, &mut query_params)?;
                         }
                     } else {

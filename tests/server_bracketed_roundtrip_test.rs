@@ -392,6 +392,7 @@ fn form_sent_by_client_only_crate(float_precision: FloatPrecision, name: &str) {
                     "schema": { "type": "object", "properties": {
                         "single": { "type": "number", "format": "float" },
                         "wide": { "type": "number", "format": "double" },
+                        "amount": { "type": "number", "format": "double" },
                         "tags": { "type": "array", "items": { "type": "string" } }
                     } },
                     "encoding": { "tags": deep() }
@@ -462,11 +463,14 @@ mod tests {
         let request = serde_json::from_str(r#"{"single":0.1,"tags":["a"]}"#).unwrap();
         let mut request: SendNumbersRequest = request;
         request.wide = Some(907.3038322028689);
+        // An `f32` holds this exactly but prints it as 1234567.2.
+        request.amount = Some(1234567.25);
         let client = HttpClient::new().with_base_url(format!("http://{address}"));
         client.send_numbers(request).await.unwrap();
         let text = received.await.unwrap();
         assert!(text.contains("single=0.1&"), "{text}");
         assert!(text.contains("wide=907.3038322028689"), "{text}");
+        assert!(text.contains("amount=1234567.25&"), "{text}");
     }
 }
 "####,
