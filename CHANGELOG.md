@@ -44,6 +44,12 @@ when correcting output that was wrong or incomplete on the wire.
 - Descriptions containing indented or unlabelled code blocks no longer become
   failing doctests, and labelled code blocks render correctly (#137).
 
+### Security
+
+- The locked dependencies used by `cargo install --locked` move past published
+  advisories in `rustls`, `rustls-webpki`, `webpki-root-certs`, `quinn-proto`,
+  `quinn-udp`, `serde_json`, `url`, `tokio`, `rustix`, and `anyhow`.
+
 ## [0.26.0] - 2026-12-02
 
 ### Added
